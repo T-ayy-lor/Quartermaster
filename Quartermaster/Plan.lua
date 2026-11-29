@@ -1887,6 +1887,7 @@ local function Build()
   -- Dragged, it stays where you put it, also after a /reload.
   frame:SetScript("OnDragStop", function(self)
     self:StopMovingOrSizing()
+    self.beside = nil
     local ui = ns.db and ns.db.account.ui
     local left, top = self:GetLeft(), self:GetTop()
     if ui and left and top then
@@ -2272,8 +2273,60 @@ local function OnHostHidden()
   lastOpen = nil
 end
 
+-- A "Plan" button on the profession window, top right (the user, 2026-11-28: "buttons to the
+-- profession pages that'd open the profession guide addon ui to the right of it"). It's one more
+-- way to open and close the plan by hand; the profession window itself still never does.
+-- Built on the game's own small button, drawn above the profession window's own pieces so
+-- nothing covers it, tinted blue with the addon's scroll icon so it reads as an addon's.
+local function MakeToggle(host)
+  if ns.planToggle or not (host and CreateFrame) then return end
+  local ok, b = pcall(CreateFrame, "Button", "QuartermasterPlanToggle", host, "SharedButtonSmallTemplate")
+  if not ok or not b then b = CreateFrame("Button", "QuartermasterPlanToggle", host, "UIPanelButtonTemplate") end
+  ns.planToggle = b
+  b:SetSize(64, 22)
+  b:SetText("Plan")
+  b:SetPoint("TOPRIGHT", host, "TOPRIGHT", -24, -38)
+  local function tint(texture)
+    if texture and texture.SetVertexColor then
+      if texture.SetDesaturated then texture:SetDesaturated(true) end
+      texture:SetVertexColor(0.35, 0.65, 1)
+    end
+  end
+  pcall(function()
+    for _, key in ipairs({ "Left", "Middle", "Right", "Center" }) do tint(b[key]) end
+    for _, get in ipairs({ "GetNormalTexture", "GetPushedTexture", "GetDisabledTexture" }) do
+      if b[get] then tint(b[get](b)) end
+    end
+  end)
+  pcall(function()
+    local icon = b:CreateTexture(nil, "OVERLAY")
+    icon:SetSize(14, 14)
+    icon:SetPoint("LEFT", b, "LEFT", 8, 0)
+    icon:SetTexture([[Interface\Icons\INV_Scroll_03]])
+    b.icon = icon
+    local label = b.GetFontString and b:GetFontString()
+    if label then
+      label:ClearAllPoints()
+      label:SetPoint("LEFT", icon, "RIGHT", 4, 0)
+      if label.SetTextColor then label:SetTextColor(1, 1, 1) end
+    end
+  end)
+  b:SetFrameStrata("HIGH")
+  b:SetFrameLevel(50)
+  b:SetScript("OnClick", function() ns.Run("planToggle", ns.PlanToggleFromProfession) end)
+  b:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Quartermaster plan")
+    GameTooltip:AddLine("Click to open your plan for this profession beside this window, or to close it.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  b:Show()
+end
+
 local function HookHost()
   local host = Host()
+  if host and not ns.planToggle then ns.Run("planToggle", MakeToggle, host) end
   if host and not hooked[host] and host.HookScript then
     hooked[host] = true
     pcall(host.HookScript, host, "OnHide", OnHostHidden)
@@ -2300,6 +2353,40 @@ end
 
 function ns.ShowPlan()
   return Show()
+end
+
+-- Puts the plan window right of the profession window, top edges level, and keeps that spot
+-- like a dragged one (so it's still there after a /reload). Off the screen's edge, the game's
+-- own clamping moves it back in.
+local function Beside(host)
+  if not (window and host) then return end
+  window:ClearAllPoints()
+  window:SetSize(WIDTH, HEIGHT)
+  window:SetPoint("TOPLEFT", host, "TOPRIGHT", 4, 0)
+  window.beside = true
+  local ui = ns.db and ns.db.account.ui
+  local left, top = window.GetLeft and window:GetLeft(), window.GetTop and window:GetTop()
+  if ui and left and top and window.GetEffectiveScale and UIParent and UIParent.GetEffectiveScale then
+    local scale = window:GetEffectiveScale() / UIParent:GetEffectiveScale()
+    ui.planPos = { point = "TOPLEFT", x = ns.Round(left * scale, 1), y = ns.Round(top * scale - UIParent:GetHeight(), 1) }
+    -- Fixed to the screen from here on, so it doesn't trail the profession window around.
+    Place()
+  end
+end
+
+-- The profession window's "Plan" button: opens the plan beside that window, on its profession;
+-- brings it there when it's open somewhere else; closes it when it's already there.
+function ns.PlanToggleFromProfession()
+  local host = Host()
+  if window and window:IsShown() and window.beside then
+    window:Hide()
+    return false
+  end
+  local name = OpenProfession()
+  if name then ns.PlanShowProfession(name) end
+  if not Show() then return false end
+  Beside(host)
+  return true
 end
 
 function ns.TogglePlan()
