@@ -33,9 +33,12 @@
 -- The window opens and closes only with the minimap button, /qm and its close button: no game
 -- window ever brings it up, moves it or takes it away. Open or closed, and where you dragged it,
 -- are kept between sessions. Opening a profession window shows that profession's goals in it.
--- It's built from the game's own window parts (the portrait window, inset, scroll frame, tick
--- box and small button WoW Forever uses). Rows follow the old CraftMatch panel: an icon, a
--- title, a colored detail line, and progress on the right.
+-- It's built from the game's own window parts (the portrait window, scroll frame, tick box and
+-- small button WoW Forever uses) and drawn in Forever's own interface art, like Bag Ledger
+-- (ns.ART in Core.lua): the bank's stone, the list in a bronze-framed sheet, "Materials" and
+-- "Steps" on heading bands, one card a row with its icon in a slot frame, the step you're on lit,
+-- and a bar for the steps done. Rows follow the old CraftMatch panel: an icon, a title, a
+-- colored detail line, and progress on the right.
 -- Clicking a row does the step, as far as an addon can:
 --   a crafting step  selects the recipe in the profession window, fills in how many, and starts
 --   a buying step    searches the auction house for the item when it's open; otherwise points
@@ -1680,21 +1683,30 @@ local function NewRow(parent)
   row:SetWidth(ROW_WIDTH)
   row:EnableMouse(true)
   if row.RegisterForClicks then row:RegisterForClicks("LeftButtonUp") end
-  -- A faint highlight under the pointer, so rows read as clickable.
+  -- Forever's list-row card; the step you're on lit gold; a faint highlight under the pointer, so
+  -- rows read as clickable.
+  local card = row:CreateTexture(nil, "BACKGROUND")
+  card:SetAllPoints()
+  ns.Art(card, ns.ART.row, 8, 1, 1, 1, 0.03)
+  row.lit = row:CreateTexture(nil, "BORDER")
+  row.lit:SetAllPoints()
+  ns.Art(row.lit, ns.ART.rowOn, 8, 1, 0.82, 0, 0.12)
+  row.lit:SetAlpha(0.8)
+  row.lit:Hide()
   local glow = row:CreateTexture(nil, "HIGHLIGHT")
   glow:SetAllPoints()
-  glow:SetColorTexture(1, 1, 1, 0.08)
+  glow:SetColorTexture(1, 0.9, 0.6, 0.08)
   row:SetScript("OnClick", RowClick)
   row:SetScript("OnEnter", RowTooltip)
   row:SetScript("OnLeave", function() GameTooltip:Hide() end)
   local ok, check = pcall(CreateFrame, "CheckButton", nil, row, "UICheckButtonTemplate")
   if ok and check then
     check:SetSize(22, 22)
-    check:SetPoint("TOPLEFT", 0, -6)
+    check:SetPoint("TOPLEFT", 2, -6)
     check:SetScript("OnClick", function(self) ns.PlanToggleStep(self.index) end)
     row.check = check
   end
-  row.icon = row:CreateTexture(nil, "ARTWORK")
+  row.icon = ns.SlotIcon(row, 26)
   row.top = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   row.top:SetJustifyH("LEFT")
   row.top:SetWordWrap(false)
@@ -1728,10 +1740,11 @@ end
 -- The materials table's columns, right to left: { key, label, right edge offset, width }.
 -- The cost column is wide enough for "12g 34s 56c" on one line.
 local MAT_COLS = {
-  { "cost", "Cost", -4, 68 }, { "buy", "Buy", -74, 28 }, { "need", "Need", -104, 28 },
-  { "bank", "Bank", -134, 28 }, { "bags", "Bags", -164, 28 },
+  { "cost", "Cost", -8, 68 }, { "buy", "Buy", -78, 28 }, { "need", "Need", -108, 28 },
+  { "bank", "Bank", -138, 28 }, { "bags", "Bags", -168, 28 },
 }
 local MAT_NAME_RIGHT = -196
+local MAT_H, ROW_GAP, BAND_H = 22, 2, 22
 
 -- Spacing inside the list, the same everywhere: the edge padding, and the gap between blocks.
 local PAD, GAP = 4, 10
@@ -1744,7 +1757,7 @@ local function MatColumns(row)
     fs:SetJustifyH("RIGHT")
     fs:SetWidth(col[4])
     if fs.SetWordWrap then fs:SetWordWrap(false) end
-    fs:SetPoint("TOPRIGHT", row, "TOPRIGHT", col[3], -4)
+    fs:SetPoint("TOPRIGHT", row, "TOPRIGHT", col[3], -6)
     row.cols[col[1]] = fs
   end
   return row.cols
@@ -1764,11 +1777,12 @@ local function LayoutStep(row, i, step, current)
     row.check:SetChecked(step.done and true or false)
     row.check:Show()
   end
-  row.icon:SetSize(28, 28)
-  row.icon:SetPoint("TOPLEFT", 24, -3)
+  row.icon:SetSize(24, 24)
+  row.icon:SetPoint("TOPLEFT", 28, -6)
   row.icon:SetTexture(IconOf(step) or QUESTION_MARK)
   if row.icon.SetDesaturated then row.icon:SetDesaturated(step.done and true or false) end
   row:SetAlpha(step.done and 0.6 or 1)
+  if row.lit then row.lit:SetShown(i == current and not step.done) end
 
   -- Progress, on the right: red while short, green when there.
   local tag = ""
@@ -1783,12 +1797,12 @@ local function LayoutStep(row, i, step, current)
       if left > 0 then tag = GOLD .. left .. " in bags|r" end
     end
   end
-  row.tag:SetPoint("TOPRIGHT", -2, -4)
+  row.tag:SetPoint("TOPRIGHT", -8, -7)
   row.tag:SetText(tag)
 
   -- The step you're on is gold, like a tracked quest; later ones white; finished ones grey.
   local title = tostring(step.title or step.text or "")
-  row.top:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, -1)
+  row.top:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 8, -1)
   row.top:SetPoint("RIGHT", row.tag, "LEFT", -6, 0)
   row.top:SetText((step.done and GREY or (i == current and GOLD or WHITE)) .. i .. ". " .. title .. "|r")
 
@@ -1806,7 +1820,7 @@ local function LayoutStep(row, i, step, current)
   row.sub:SetPoint("TOPLEFT", row.top, "BOTTOMLEFT", 0, -3)
   -- A set width, not a right-hand anchor: the game only knows a wrapped line's height once its
   -- width is known, and an anchored one isn't until the next frame (long lines ran over the row below).
-  row.sub:SetWidth(ROW_WIDTH - 60)
+  row.sub:SetWidth(ROW_WIDTH - 70)
   sub = sub and ((step.done and GREY or KIND_COLOR[step.k] or WHITE) .. sub .. "|r")
   local luck
   if step.k == "craft" and step.carried then
@@ -1821,7 +1835,7 @@ local function LayoutStep(row, i, step, current)
   end
   if luck then sub = (sub and (sub .. "\n") or "") .. luck end
   row.sub:SetText(sub or "")
-  local h = math.max(34, 20 + (sub and (row.sub:GetStringHeight() or 10) or 0) + 4)
+  local h = math.max(36, 24 + (sub and (row.sub:GetStringHeight() or 10) or 0) + 6)
   row:SetHeight(h)
   return h
 end
@@ -1849,13 +1863,14 @@ local function LayoutMat(row, mat)
   if mat.also then row.step.note = (row.step.note and (row.step.note .. "  ") or "") .. "(" .. mat.also .. ")" end
   row.icon:ClearAllPoints(); row.top:ClearAllPoints(); row.tag:ClearAllPoints(); row.sub:ClearAllPoints()
   if row.check then row.check:Hide() end
+  if row.lit then row.lit:Hide() end
   row:SetAlpha(1)
   row.icon:SetSize(16, 16)
-  row.icon:SetPoint("TOPLEFT", 4, -2)
+  row.icon:SetPoint("TOPLEFT", 6, -3)
   row.icon:SetTexture(Try(GetItemIcon, mat.item) or QUESTION_MARK)
   if row.icon.SetDesaturated then row.icon:SetDesaturated(false) end
   row.tag:SetText("")
-  row.top:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 5, -2)
+  row.top:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, -2)
   row.top:SetPoint("RIGHT", row, "RIGHT", MAT_NAME_RIGHT, 0)
   row.top:SetText(WHITE .. tostring(mat.name or ("item " .. tostring(mat.item))) .. "|r")
   row.sub:SetText("")
@@ -1868,8 +1883,8 @@ local function LayoutMat(row, mat)
   cols.cost:SetText(short == 0 and "" or (mat.each and (GOLD .. Money(cost) .. "|r")
     or (HasAuctionator() and (GREY .. "no price|r") or "")))
   for _, fs in pairs(cols) do fs:Show() end
-  row:SetHeight(20)
-  return 20, cost
+  row:SetHeight(MAT_H)
+  return MAT_H, cost
 end
 
 local function Build()
@@ -1898,6 +1913,7 @@ local function Build()
   -- Only the minimap button, /qm and the close button open or close it.
   frame:SetScript("OnHide", function() if not frame.hiddenByCode then SaveOpen(false) end end)
   frame:SetScript("OnShow", function() SaveOpen(true) end)
+  ns.Stone(frame)
 
   -- Two dropdowns at the top, the game's own (as its settings windows use): which profession,
   -- then which goal.
@@ -2008,7 +2024,7 @@ local function Build()
   hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
   frame.costHover = hover
 
-  local inset = CreateFrame("Frame", nil, frame, "InsetFrameTemplate")
+  local inset = ns.Sheet(frame)
   inset:SetPoint("TOPLEFT", 10, -32 - 3 * HEADER_ROW)
   inset:SetPoint("BOTTOMRIGHT", -10, 34)
   frame.inset = inset
@@ -2021,6 +2037,15 @@ local function Build()
   scroll:SetScrollChild(content)
   frame.content = content
 
+  -- "Materials" and "Steps" each on a heading band (the Materials band carries the table's
+  -- column names too).
+  local function Band()
+    local band = ns.Band(content)
+    band:SetSize(ROW_WIDTH, BAND_H)
+    band:Hide()
+    return band
+  end
+  frame.matsBand, frame.stepsBand = Band(), Band()
   frame.matsTitle = content:CreateFontString(nil, "ARTWORK", "GameFontNormal")
   frame.matsTitle:SetJustifyH("LEFT")
   frame.matsTitle:SetText("Materials")
@@ -2044,7 +2069,7 @@ local function Build()
     local fs = head:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     fs:SetJustifyH("RIGHT")
     fs:SetWidth(col[4])
-    fs:SetPoint("TOPRIGHT", head, "TOPRIGHT", col[3], 0)
+    fs:SetPoint("TOPRIGHT", head, "TOPRIGHT", col[3], -6)
     fs:SetText(col[2])
     head.labels[col[1]] = fs
   end
@@ -2097,8 +2122,17 @@ local function Build()
   clear:SetScript("OnLeave", function() GameTooltip:Hide() end)
   frame.refresh = clear
 
+  -- Steps done: a bar in Forever's art, and the count beside it.
+  local barBack = frame:CreateTexture(nil, "ARTWORK")
+  barBack:SetSize(110, 16)
+  barBack:SetPoint("BOTTOMLEFT", 14, 11)
+  ns.Capped(frame, "ARTWORK", barBack, ns.ART.barBack, 12, 16, 0, 0, 0, 0.6)
+  local barFill = frame:CreateTexture(nil, "OVERLAY")
+  barFill:SetHeight(8)
+  barFill:SetPoint("LEFT", barBack, "LEFT", 5, 0)
+  frame.progressBar = barFill
   frame.progress = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-  frame.progress:SetPoint("BOTTOMLEFT", 14, 14)
+  frame.progress:SetPoint("LEFT", barBack, "RIGHT", 8, 0)
 
   frame.hiddenByCode = true
   frame:Hide()
@@ -2181,19 +2215,20 @@ function Refresh()
   -- Materials first: what you have, what the plan needs, and what the missing part costs.
   local mats = v.mats or {}
   if #mats > 0 then
-    y = y + PAD
+    window.matsBand:ClearAllPoints()
+    window.matsBand:SetPoint("TOPLEFT", 0, -y)
+    window.matsBand:Show()
     window.matsTitle:ClearAllPoints()
-    window.matsTitle:SetPoint("TOPLEFT", PAD, -y)
+    window.matsTitle:SetPoint("TOPLEFT", PAD + 4, -y - 5)
     window.matsTitle:Show()
-    y = y + 18
     window.matsHead:ClearAllPoints()
     window.matsHead:SetPoint("TOPLEFT", 0, -y)
     window.matsHead:Show()
-    y = y + 16
+    y = y + BAND_H + 3
     local toBuy, unpriced = 0, false
     for _, mat in ipairs(mats) do
       local h, cost = LayoutMat(row(), mat)
-      y = y + h
+      y = y + h + ROW_GAP
       toBuy = toBuy + cost
       if not mat.each and HasAuctionator() and Count(mat.item, true) < (mat.need or 0) then unpriced = true end
     end
@@ -2236,11 +2271,16 @@ function Refresh()
       if ahShort then y = y + GAP + 20 end
     end
     y = y + GAP
+    window.stepsBand:ClearAllPoints()
+    window.stepsBand:SetPoint("TOPLEFT", 0, -y)
+    window.stepsBand:Show()
     window.stepsTitle:ClearAllPoints()
-    window.stepsTitle:SetPoint("TOPLEFT", PAD, -y)
+    window.stepsTitle:SetPoint("TOPLEFT", PAD + 4, -y - 5)
     window.stepsTitle:Show()
-    y = y + 18 + PAD
+    y = y + BAND_H + 3
   else
+    window.matsBand:Hide()
+    window.stepsBand:Hide()
     window.matsTitle:Hide()
     window.matsNote:Hide()
     window.matsShort:Hide()
@@ -2251,7 +2291,7 @@ function Refresh()
   end
 
   for i, step in ipairs(v.steps) do
-    y = y + LayoutStep(row(), i, step, current)
+    y = y + LayoutStep(row(), i, step, current) + ROW_GAP
     if step.done then done = done + 1 end
   end
   for i = used + 1, #rows do rows[i]:Hide() end
@@ -2260,6 +2300,15 @@ function Refresh()
   local behind = false
   for _, step in ipairs(v.steps or {}) do
     if Behind(step) then behind = true end
+  end
+  local share = #v.steps > 0 and done / #v.steps or 0
+  window.progressBar:SetWidth(math.max(1, math.floor(100 * share + 0.5)))
+  window.progressBar:SetShown(share > 0 and not working)
+  window.progressBar:SetVertexColor(1, 1, 1)
+  if share >= 1 then
+    if ns.Art(window.progressBar, ns.ART.barWhite, nil, 1, 0.82, 0.2, 1) then window.progressBar:SetVertexColor(1, 0.82, 0.2) end
+  else
+    ns.Art(window.progressBar, ns.ART.barGreen, nil, 0.3, 0.8, 0.2, 1)
   end
   window.progress:SetText(working and "Working it out..." or (done .. " of " .. #v.steps .. " steps done"
     .. (behind and "   |cffff8040skill-ups behind: Refresh|r" or "")))

@@ -948,9 +948,12 @@ function P.BuildRecipes(key, profession, includeAHPatterns, market)
   local trainers = P.TrainerOffers(key, profession)
   market = market or P.Market(key)
   local who = info(key)
+  -- Patterns sold by vendors you've opened: only ones this character can use (a Horde vendor an
+  -- alt opened isn't a place for an Alliance character to buy; 2026-12-02, a plan sent an Alliance
+  -- character to Mahu in Thunder Bluff).
   local vendors = {}
   for npc, v in vendorsInOrder() do
-    if type(v) == "table" then
+    if type(v) == "table" and usable(v, who) then
       for _, it in ipairs(list(v.items)) do
         if it.id then
           vendors[it.id] = vendors[it.id] or {}
