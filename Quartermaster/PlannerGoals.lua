@@ -163,6 +163,8 @@ local function delivery(plan, key, market)
   for _, l in ipairs(plan.learns) do
     if not l.tool and not learnAt[l.spell] then learnAt[l.spell] = l end
   end
+  local sellEach = {}
+  for _, row in ipairs(plan.sells or {}) do sellEach[row.item] = row.each end
   local ranks, nextRank = list(plan.ranks), 1
   for index, st in ipairs(plan.stretches) do
     -- A rank is trained right before the first crafts that go past its cap.
@@ -209,6 +211,15 @@ local function delivery(plan, key, market)
       icon = st.item, n = st.crafts,
       -- For bad luck, worked out live in the window: how the recipe's chances go, and what one takes.
       diff = st.difficulty and copy(st.difficulty) or nil, reagents = st.reagents and copy(st.reagents) or nil }
+    -- Selling what these crafts made, when the plan counts it: right after them, at any vendor,
+    -- so the bags empty and the gold is there for what comes next.
+    local each = st.item and sellEach[st.item]
+    if each then
+      local n = whole((st.makes1 or 1) * st.crafts)
+      steps[#steps + 1] = { k = "sell", item = st.item, icon = st.item, n = n, near = "vendor",
+        title = ("Sell %d %s"):format(n, st.name),
+        sub = ("To any vendor, %s (%s each). Sell as your bags fill"):format(Money(n * each), Money(each)) }
+    end
   end
 
   local need = {}
@@ -236,6 +247,10 @@ local function delivery(plan, key, market)
   local summary = ("Cost %s. You have %s."):format(Money(plan.cost.total), Money(plan.gold))
   if plan.short > 0 then
     summary = summary .. (" %s short."):format(Money(plan.short))
+  end
+  if plan.cost.back then
+    summary = summary .. (" A vendor pays %s for what you make: %s after selling."):format(Money(plan.cost.back),
+      Money(plan.cost.total - plan.cost.back))
   end
   -- What the cheapest plan hides, and what to watch for.
   local notes = {}
@@ -1674,6 +1689,11 @@ local function costsOf(level, skill, to, profession)
   if to > skill and (level.cost or 0) > 0 then
     out.parts[1] = { ("Leveling %s %d to %d"):format(profession, skill, to), floor(level.cost + 0.5) }
   end
+  -- Selling what the leveling makes to a vendor (only when the player ticked it): what comes back.
+  if level.back then
+    out.back = floor(level.back + 0.5)
+    out.notes[#out.notes + 1] = "Sell as your bags fill: what the vendor pays goes toward the materials still to buy."
+  end
   for _, note in ipairs(list(level.notes)) do out.notes[#out.notes + 1] = note end
   return out
 end
@@ -1710,10 +1730,10 @@ local function levelPlan(plan, level)
       summary = "Nothing to buy: this skill comes from " .. doing .. "." }
   else
     skillPlan = P.PlanSkill(key, profession, level,
-      { market = plan.market, recipes = plan.recipes, skipped = plan.skipped })
+      { market = plan.market, recipes = plan.recipes, skipped = plan.skipped, sell = P.SellCrafts() })
     local steps, mats, summary, notes = delivery(skillPlan, key, plan.market)
     entry = { steps = steps, mats = mats, summary = summary, to = skillPlan.to, cost = skillPlan.cost.total,
-      plan = skillPlan, notes = notes }
+      back = skillPlan.cost.back, plan = skillPlan, notes = notes }
   end
   plan.levels[level], plan.plans[level] = entry, skillPlan
   return entry, skillPlan

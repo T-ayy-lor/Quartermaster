@@ -398,7 +398,15 @@ local function CostText(v)
   for _, step in ipairs(v.steps or {}) do
     if step.k == "learn" and step.noBuy and not step.done then drop = " |cffff8040+ recipe (drop only)|r" end
   end
-  return "Cost |cffffffff" .. Money(left) .. "|r" .. drop .. "   You have "
+  -- Selling crafts to a vendor counted (the tick box): what's left after the vendor has paid.
+  local net = ""
+  if type(costs.back) == "number" then
+    local after = (costs.total or 0) - costs.back
+    net = after >= 0 and ("  net |cffffffff" .. Money(after) .. "|r")
+      or ("  net |cff40ff40+" .. Money(-after) .. "|r")
+  end
+  -- "Have" when the net figure shares the line, so it stays one line.
+  return "Cost |cffffffff" .. Money(left) .. "|r" .. net .. drop .. (net ~= "" and "   Have " or "   You have ")
     .. (have >= left and "|cff40ff40" or "|cffff4040") .. Money(have) .. "|r"
 end
 
@@ -423,6 +431,12 @@ local function CostTooltip(self)
     GameTooltip:AddDoubleLine(tostring(part[1]), Money(part[2]), 1, 1, 1, 1, 1, 1)
   end
   GameTooltip:AddDoubleLine("Total", Money(costs.total or 0), 1, 0.82, 0, 1, 0.82, 0)
+  if type(costs.back) == "number" then
+    local after = (costs.total or 0) - costs.back
+    GameTooltip:AddDoubleLine("Selling what you make to a vendor", "-" .. Money(costs.back), 0.25, 1, 0.25, 0.25, 1, 0.25)
+    GameTooltip:AddDoubleLine(after >= 0 and "After selling" or "Ahead after selling", Money(math.abs(after)),
+      1, 0.82, 0, 1, 0.82, 0)
+  end
   GameTooltip:AddDoubleLine("Still to spend", Money(StillToSpend(v)), 1, 0.82, 0, 1, 1, 1)
   GameTooltip:AddDoubleLine("You have", Money(Try(GetMoney) or 0), 0.7, 0.7, 0.7, 1, 1, 1)
   for _, note in ipairs(type(costs.notes) == "table" and costs.notes or {}) do
@@ -2105,6 +2119,32 @@ local function Build()
   shop:Hide()
   frame.shop = shop
 
+  -- On the Steps band, at the right: count selling what the leveling makes to a vendor (the
+  -- user, 2026-12-03, comparing with a site that does). Off unless ticked; kept for the account.
+  local okSell, sellBox = pcall(CreateFrame, "CheckButton", nil, content, "UICheckButtonTemplate")
+  if okSell and sellBox then
+    sellBox:SetSize(20, 20)
+    sellBox:SetPoint("RIGHT", frame.stepsBand, "RIGHT", -4, 0)
+    sellBox:SetScript("OnClick", function(self) ns.Run("planSell", ns.PlanSetSell, self:GetChecked() and true or false) end)
+    local function tip(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine("Sell crafts to a vendor")
+      GameTooltip:AddLine("Counts what a vendor pays for the items you make while leveling, and picks the recipes "
+        .. "that cost least after selling them. The plan ends with what to sell. Cost is still the gold "
+        .. "you lay out; the figure after selling is beside it.", 1, 1, 1, true)
+      GameTooltip:AddLine("Off: the plan spends the least gold and sells nothing.", 0.7, 0.7, 0.7, true)
+      GameTooltip:Show()
+    end
+    sellBox:SetScript("OnEnter", tip)
+    sellBox:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    sellBox.label = content:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    sellBox.label:SetPoint("RIGHT", sellBox, "LEFT", -2, 0)
+    sellBox.label:SetText("Sell crafts to a vendor")
+    sellBox:Hide()
+    sellBox.label:Hide()
+    frame.sellBox = sellBox
+  end
+
   local okButton, clear = pcall(CreateFrame, "Button", nil, frame, "SharedButtonSmallTemplate")
   if not okButton or not clear then clear = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate") end
   clear:SetSize(110, 22)
@@ -2277,6 +2317,12 @@ function Refresh()
     window.stepsTitle:ClearAllPoints()
     window.stepsTitle:SetPoint("TOPLEFT", PAD + 4, -y - 5)
     window.stepsTitle:Show()
+    if window.sellBox then
+      local ui = ns.db and ns.db.account.ui
+      window.sellBox:SetChecked(ui ~= nil and ui.sellCrafts == true)
+      window.sellBox:Show()
+      window.sellBox.label:Show()
+    end
     y = y + BAND_H + 3
   else
     window.matsBand:Hide()
@@ -2288,6 +2334,7 @@ function Refresh()
     if window.noAuction then window.noAuction:Hide() end
     if window.matsHead then window.matsHead:Hide() end
     window.stepsTitle:Hide()
+    if window.sellBox then window.sellBox:Hide() window.sellBox.label:Hide() end
   end
 
   for i, step in ipairs(v.steps) do
@@ -2477,6 +2524,15 @@ function FollowProfession()
   end
   -- Otherwise the profession window hasn't changed: whatever you're browsing in the plan
   -- (another profession's goals, say) stays as it is.
+end
+
+-- The "Sell crafts to a vendor" tick box: saved for the account, and the goals are worked out
+-- again with it (like Refresh: a plan under way is replaced).
+function ns.PlanSetSell(on)
+  local ui = ns.db and ns.db.account.ui
+  if not ui then return end
+  ui.sellCrafts = on and true or nil
+  ns.PlanRefresh()
 end
 
 -- Works the goals that are showing out again, from what you have right now.

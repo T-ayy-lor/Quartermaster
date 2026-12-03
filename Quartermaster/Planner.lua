@@ -176,6 +176,32 @@ function P.Item(item)
   return (item and (items[item] or items[tostring(item)])) or {}
 end
 
+-- What a vendor pays for one of an item: the game's own data, else what was recorded. Nil when
+-- it can't be sold.
+function P.SellPrice(item)
+  local fact = ns.itemFacts and ns.itemFacts[item]
+  local price = fact and fact.s or P.Item(item).sell
+  if type(price) == "number" and price > 0 then return price end
+  return nil
+end
+
+-- Whether skill plans count selling what they make to a vendor (the plan window's tick box;
+-- PlannerJobs.lua reads the saved setting). Off unless the player turns it on.
+function P.SellCrafts() return false end
+
+-- What the crafts a skill plan makes are worth at a vendor: item -> price, for everything the
+-- recipes make that no recipe uses as a material (those stay, to be used).
+function P.Sellable(recipes)
+  local used, out = {}, {}
+  for _, r in ipairs(recipes) do
+    for _, reagent in ipairs(r.reagents) do used[reagent[1]] = true end
+  end
+  for _, r in ipairs(recipes) do
+    if r.item and not used[r.item] and out[r.item] == nil then out[r.item] = P.SellPrice(r.item) end
+  end
+  return out
+end
+
 -- The character level an item needs: recorded, or asked from the game (PlannerJobs.lua), or nil.
 function P.ItemLevel(item)
   local req = P.Item(item).req
@@ -1237,6 +1263,12 @@ function Run:craftOnce(recipe, skill, inv, ops)
   return gold, soft, crafts
 end
 
+-- What a vendor pays for that many crafts of a recipe, when the plan counts selling them.
+function Run:back(recipe, crafts)
+  local price = self.sell and recipe.item and self.sell[recipe.item]
+  return price and price * recipe.makes * crafts or 0
+end
+
 -- Lowest average cost per point over the next stretch with this recipe, or nil.
 function Run:score(recipe, skill, target)
   if recipe.required > skill then return nil end
@@ -1257,9 +1289,10 @@ function Run:score(recipe, skill, target)
   local scratch = {}
   for _ = 1, min(LOOKAHEAD, target - skill) do
     for i = #scratch, 1, -1 do scratch[i] = nil end
-    local g, soft = self:craftOnce(recipe, s, inv, scratch)
+    local g, soft, crafts = self:craftOnce(recipe, s, inv, scratch)
     if not g then break end
-    total = total + g + soft
+    -- With selling counted, what a vendor pays for these crafts comes off.
+    total = total + g + soft - self:back(recipe, crafts)
     s = s + recipe.points
     local avg = total / (s - skill)
     if best == nil or avg < best - EPS then best = avg end
@@ -1314,7 +1347,8 @@ function Run:walk(skill, target)
       end
     end
     self.commits[#self.commits + 1] = { recipe = recipe, skill = skill, crafts = crafts, gold = g,
-      chance = chance(skill, recipe.difficulty), ops = ops, learn = learn, pre = pre }
+      chance = chance(skill, recipe.difficulty), ops = ops, learn = learn, pre = pre,
+      back = self:back(recipe, crafts) }
     skill = skill + recipe.points
     current = recipe
   end
@@ -1405,10 +1439,14 @@ function P.PlanSkill(key, profession, target, opts)
   local owned = {}
   for item, e in pairs(ownedFull) do owned[item] = e.total end
 
+  -- Selling what's made to a vendor, when asked for: the walk then goes for the least gold after
+  -- the vendor has paid, not the least laid out.
+  local sell = opts.sell and P.Sellable(recipes) or nil
   local run, reached, bestGold
   local function walks(mats)
     for _, weight in ipairs(opts.weights or OWNED_WEIGHTS) do
       local trial = P.NewRun(recipes, market, owned, weight, opts.noMake, nil, mats)
+      trial.sell = sell
       local got = trial:walk(skill, target)
       local trials = { { trial, got } }
       -- A recipe the walk ends up learning is paid for either way. Walk again with those counted
@@ -1419,12 +1457,14 @@ function P.PlanSkill(key, profession, target, opts)
       end
       if any then
         local again = P.NewRun(recipes, market, owned, weight, opts.noMake, paid, mats)
+        again.sell = sell
         trials[2] = { again, again:walk(skill, target) }
       end
       for _, t in ipairs(trials) do
         local gold = t[1]:gold()
         for _, commit in ipairs(t[1].commits) do
           if commit.learn then gold = gold + (commit.learn.trip or 0) end
+          gold = gold - (commit.back or 0)
         end
         -- Furthest skill first, then least gold.
         if not run or t[2] > reached or (t[2] == reached and gold < bestGold) then
@@ -1495,6 +1535,7 @@ function P.PlanSkill(key, profession, target, opts)
     final.learned[r.spell] = true
     st.crafts = whole(st.expected)
     st.difficulty, st.reagents = r.difficulty, r.reagents
+    st.makes1 = r.makes ~= 1 and r.makes or nil -- how many one craft makes, when not one
     local ops = {}
     for _, l in ipairs(st.pre or {}) do final.learned[l.spell] = true end
     -- The camp station these crafts are made beside: one, before the first stretch that needs it.
@@ -1709,6 +1750,27 @@ function P.PlanSkill(key, profession, target, opts)
     return a.item < b.item
   end)
 
+  -- What goes to a vendor at the end: everything the stretches made that sells, in whole crafts.
+  local sells, sellBy, backTotal = nil, {}, 0
+  if sell then
+    sells = {}
+    for _, st in ipairs(stretches) do
+      local r = bySpell[st.spell]
+      local price = r.item and sell[r.item]
+      if price then
+        local row = sellBy[r.item]
+        if not row then
+          row = { item = r.item, name = names(r.item), n = 0, each = price, total = 0 }
+          sellBy[r.item] = row
+          sells[#sells + 1] = row
+        end
+        row.n = row.n + whole(r.makes * st.crafts)
+        row.total = row.n * price
+      end
+    end
+    for _, row in ipairs(sells) do backTotal = backTotal + row.total end
+  end
+
   local buyTotal, learnTotal = 0, 0
   for _, row in ipairs(shopping) do buyTotal = buyTotal + row.total end
   for _, l in ipairs(learns) do learnTotal = learnTotal + l.cost end
@@ -1716,7 +1778,8 @@ function P.PlanSkill(key, profession, target, opts)
   return {
     char = key, profession = profession, from = skill, to = reached, target = target, cap = cap,
     stretches = stretches, learns = learns, ranks = ranks, shopping = shopping, used = used, leftovers = leftovers,
-    cost = { buy = buyTotal, learn = learnTotal, total = total },
+    cost = { buy = buyTotal, learn = learnTotal, total = total, back = sell and backTotal or nil },
+    sells = sells,
     gold = budget, short = max(0, total - budget), affordableTo = affordableTo,
     cashflow = cashflow, tradeoffs = tradeoffs, warnings = warnings, skipped = skipped,
     recipesConsidered = #recipes,

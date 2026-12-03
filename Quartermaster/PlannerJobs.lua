@@ -115,6 +115,12 @@ end
 -- Places: where you are, how far things are, and where unrecorded NPCs stand
 ----------------------------------------------------------------------
 
+-- The plan window's "Sell crafts" tick box, kept for the account.
+function P.SellCrafts()
+  local ui = ns.db and ns.db.account and ns.db.account.ui
+  return ui ~= nil and ui.sellCrafts == true
+end
+
 function P.Here()
   local pos = ns.Position()
   if pos.map and pos.x then return { map = pos.map, x = pos.x, y = pos.y } end

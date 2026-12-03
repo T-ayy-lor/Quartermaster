@@ -4,7 +4,7 @@ A profession companion for World of Warcraft: Forever. Pick a goal (a skill leve
 gear upgrade) and it works out the cheapest way there from what you own, vendor and trainer
 prices, and auction prices. The steps tick themselves off as you go.
 
-**Version 1.1.0.**
+**Version 1.2.0.**
 
 ## Requirements
 
@@ -32,6 +32,11 @@ Download `Quartermaster-<version>.zip` from the
 `/qm`, the minimap button or the window's close button open and close it. The blue **Plan** button on the
 profession window opens it right beside that window, on that profession, and closes it again. **Refresh** works the
 plan out again.
+
+Plans spend the least gold and sell nothing. Tick **Sell crafts to a vendor** (on the Steps heading) to
+count what a vendor pays for the items you make while leveling: the plan then picks the recipes that cost
+least after selling them, adds a sell step after each batch, and shows the cost after selling beside the
+gold you lay out.
 
 Curious about a profession you don't have? Pick it under "Professions you haven't learned" in
 the profession dropdown to see what any skill level would cost, starting from learning it.

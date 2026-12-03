@@ -12,7 +12,7 @@
 
 local ADDON, ns = ...
 
-ns.VERSION = "1.1.0"
+ns.VERSION = "1.2.0"
 ns.SCHEMA = 1
 
 local unpackSafe = unpack or table.unpack
