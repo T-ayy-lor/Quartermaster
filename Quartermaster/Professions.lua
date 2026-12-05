@@ -94,9 +94,13 @@ local function SaveOpenProfession()
   if old and ns.Same(old, data) then
     old.savedAt = time()
   else
+    -- The planner goes by the recipes themselves (which exist, which are known, what they take).
+    -- The skill and its cap are saved with them, but a skill point isn't a new recipe list.
+    local sameList = old and ns.Same(old.recipes or {}, data.recipes) and ns.Same(old.categories or {}, data.categories)
     data.savedAt = time()
     c.recipes[prof] = data
     ns.MarkDirty("recipes")
+    if not sameList and ns.Planner then ns.Planner.Touch() end
     -- The first exact list for this profession: goals made from the built-in recipe data are
     -- worked out again from it, unless the picked goal's plan is under way (it stays as it is
     -- until Refresh).

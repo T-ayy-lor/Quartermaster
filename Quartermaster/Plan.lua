@@ -328,6 +328,9 @@ local function ViewOf(plan)
   return v
 end
 
+-- Professions whose Refresh button was pressed and whose goals aren't back yet.
+local refreshing = {}
+
 -- Forgets the built views, so the next look rebuilds them (after the bank changes).
 local function ForgetViews()
   for plan in pairs(views) do views[plan] = nil end
@@ -387,27 +390,41 @@ end
 -- materials and learn its recipes (the user, 2026-11-24: "as i acquire items, this cost should go
 -- down"), against the gold you have right now (green when it covers it). What the whole plan
 -- costs, and what that's made of, is in its tooltip.
-local function CostText(v)
+local function CostParts(v)
   local costs = v and v.ready and v.target and type(v.target.costs) == "table" and v.target.costs or nil
   if not costs then return nil end
   local left = StillToSpend(v)
   local have = Try(GetMoney) or 0
+  local out = { caption = "Cost", big = "|cffffffff" .. Money(left) .. "|r",
+    have = (have >= left and "|cff40ff40" or "|cffff4040") .. Money(have) .. "|r", net = left }
+  -- The same in one line (what the header read before the panel).
+  out.line = "Cost " .. out.big .. "   You have " .. out.have
   -- A recipe no gold gets (a pattern that only drops and binds when picked up) is said beside
   -- the cost, so the figure doesn't read as everything the goal takes.
-  local drop = ""
   for _, step in ipairs(v.steps or {}) do
-    if step.k == "learn" and step.noBuy and not step.done then drop = " |cffff8040+ recipe (drop only)|r" end
+    if step.k == "learn" and step.noBuy and not step.done then out.big = out.big .. "  |cffff8040+ recipe (drop only)|r" end
   end
-  -- Selling crafts to a vendor counted (the tick box): what's left after the vendor has paid.
-  local net = ""
+  -- What's made is sold (to a vendor, or disenchanted and sold at the auction house): the net
+  -- is the figure that matters (the user, 2026-12-04: "make the net cost the primary metric
+  -- shown"): what's still to spend less what still comes back for the sell steps not done.
   if type(costs.back) == "number" then
-    local after = (costs.total or 0) - costs.back
-    net = after >= 0 and ("  net |cffffffff" .. Money(after) .. "|r")
-      or ("  net |cff40ff40+" .. Money(-after) .. "|r")
+    local back, any = 0, false
+    for _, step in ipairs(v.steps or {}) do
+      if step.k == "sell" and type(step.back) == "number" then
+        any = true
+        if not step.done then back = back + step.back end
+      end
+    end
+    if not any then back = costs.back end
+    local net = left - back
+    out.net = net
+    -- To the silver from a gold up, so the two fit beside the caption.
+    local function short(c) return Money(c >= 10000 and math.floor(c / 100 + 0.5) * 100 or c) end
+    out.caption = (net >= 0 and "Net cost" or "Net gain")
+      .. GREY .. "   spend |r|cffffffff" .. short(left) .. "|r" .. GREY .. "  ·  back |r|cffffffff" .. short(back) .. "|r"
+    out.big = net >= 0 and ("|cffffffff" .. Money(net) .. "|r") or ("|cff40ff40+" .. Money(-net) .. "|r")
   end
-  -- "Have" when the net figure shares the line, so it stays one line.
-  return "Cost |cffffffff" .. Money(left) .. "|r" .. net .. drop .. (net ~= "" and "   Have " or "   You have ")
-    .. (have >= left and "|cff40ff40" or "|cffff4040") .. Money(have) .. "|r"
+  return out
 end
 
 -- How much gold the plan is short of what it still has to spend, for the line under the
@@ -433,7 +450,7 @@ local function CostTooltip(self)
   GameTooltip:AddDoubleLine("Total", Money(costs.total or 0), 1, 0.82, 0, 1, 0.82, 0)
   if type(costs.back) == "number" then
     local after = (costs.total or 0) - costs.back
-    GameTooltip:AddDoubleLine("Selling what you make to a vendor", "-" .. Money(costs.back), 0.25, 1, 0.25, 0.25, 1, 0.25)
+    GameTooltip:AddDoubleLine(ns.P.Crafts() == "disenchant" and "Disenchanting or selling what you make" or "Selling what you make to a vendor", "-" .. Money(costs.back), 0.25, 1, 0.25, 0.25, 1, 0.25)
     GameTooltip:AddDoubleLine(after >= 0 and "After selling" or "Ahead after selling", Money(math.abs(after)),
       1, 0.82, 0, 1, 0.82, 0)
   end
@@ -1343,6 +1360,25 @@ local WIDTH, HEIGHT = 384, 512
 -- The header: everything shares one left edge (clear of the portrait) and one right edge, in
 -- rows the same distance apart.
 local HEADER_LEFT, HEADER_RIGHT, HEADER_ROW = 70, 14, 28
+-- The summary panel under the dropdowns: PLATE_TOP for the figures, then PLATE_ROW for the
+-- three choices for what's made; PLATE_PAD in from its edge, PLATE_GAP above and below it.
+local PLATE_TOP, PLATE_ROW, PLATE_PAD, PLATE_GAP = 46, 44, 10, 3
+local MODE_GAP = 4
+-- What becomes of what the leveling makes: the three choices in the summary panel.
+local MODES = {
+  vendor = { name = "Sell to a vendor", title = "Sell crafts to a vendor",
+    tip = "Picks the recipes that cost least after a vendor has paid for what you make, and counts that. "
+      .. "A sell step follows each batch. You lay out more gold than with \"Keep them\", and get most of it back." },
+  disenchant = { name = "Disenchant", title = "Disenchant crafts, sell the materials",
+    tip = "Counts what the dust, essences and shards from disenchanting your crafts fetch at the auction house "
+      .. "(lowest price, less its 5% cut), from Wowhead's Forever disenchant records. What can't be disenchanted, "
+      .. "or pays more at a vendor, goes to a vendor. Needs an enchanter: you, or one you can mail. Selling a lot "
+      .. "at once can fetch less than today's lowest price. The plan and what you spend are the same as with "
+      .. "\"Sell to a vendor\": only what comes back differs." },
+  keep = { name = "Keep them", title = "Keep what you make",
+    tip = "Sells nothing: picks the recipes that take the least gold to buy." },
+}
+local PLATE_H = PLATE_TOP + PLATE_ROW + 2
 local ROW_WIDTH = WIDTH - 20 - 16 - 22 -- inset, padding, scroll bar
 
 local function ProfessionIcon(name)
@@ -2022,24 +2058,49 @@ local function Build()
   end
   frame.goal = frame.GoalDropdown(1)
 
-  frame.summary = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-  -- The text lines up with the text inside the dropdowns above it.
-  -- One line, in its own row under the goal dropdown.
-  frame.summary:SetPoint("TOPLEFT", HEADER_LEFT + 8, -32 - 2 * HEADER_ROW - 6)
-  frame.summary:SetPoint("RIGHT", frame, "RIGHT", -HEADER_RIGHT - 4, 0)
+  -- The summary panel under the dropdowns: the figure that matters, large ("Cost", or "Net
+  -- cost" when selling crafts to a vendor is ticked), the gold you have at the right, and under
+  -- them the three choices for what's made, each with what the goal then nets. The user,
+  -- 2026-12-04: "can you just make this addon prettier? organize it better".
+  local plate = ns.Sheet(frame)
+  plate:SetPoint("TOPLEFT", 10, -32 - 2 * HEADER_ROW - PLATE_GAP)
+  plate:SetPoint("RIGHT", frame, "RIGHT", -10, 0)
+  plate:SetHeight(PLATE_H)
+  frame.plate = plate
+  plate.caption = plate:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+  plate.caption:SetPoint("TOPLEFT", PLATE_PAD, -PLATE_PAD)
+  plate.big = plate:CreateFontString(nil, "ARTWORK", "GameFontHighlightLarge")
+  plate.big:SetPoint("TOPLEFT", plate.caption, "BOTTOMLEFT", 0, -3)
+  plate.haveCaption = plate:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+  plate.haveCaption:SetPoint("TOPRIGHT", -PLATE_PAD, -PLATE_PAD)
+  plate.haveCaption:SetText("You have")
+  plate.have = plate:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+  plate.have:SetPoint("TOPRIGHT", plate.haveCaption, "BOTTOMRIGHT", 0, -4)
+  -- A thin line between the figures and the tick box's row.
+  plate.rule = plate:CreateTexture(nil, "ARTWORK")
+  plate.rule:SetColorTexture(0.55, 0.43, 0.24, 0.35)
+  plate.rule:SetHeight(1)
+  plate.rule:SetPoint("TOPLEFT", PLATE_PAD, -PLATE_TOP)
+  plate.rule:SetPoint("RIGHT", plate, "RIGHT", -PLATE_PAD, 0)
+  -- Words in place of the figures: "Pick a goal from the list above.", "Working it out...".
+  frame.summary = plate:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+  frame.summary:SetPoint("TOPLEFT", PLATE_PAD, -PLATE_PAD)
+  frame.summary:SetPoint("RIGHT", plate, "RIGHT", -PLATE_PAD, 0)
+  frame.summary:SetHeight(PLATE_TOP - 2 * PLATE_PAD)
   frame.summary:SetJustifyH("LEFT")
+  frame.summary:SetJustifyV("MIDDLE")
   frame.summary:SetWordWrap(true)
-  -- Hovering the cost line shows the full breakdown.
-  local hover = CreateFrame("Frame", nil, frame)
-  hover:SetPoint("TOPLEFT", frame.summary, "TOPLEFT", 0, 2)
-  hover:SetPoint("BOTTOMRIGHT", frame.summary, "BOTTOMRIGHT", 0, -2)
+  -- Hovering the figures shows the full breakdown.
+  local hover = CreateFrame("Frame", nil, plate)
+  hover:SetPoint("TOPLEFT", 0, 0)
+  hover:SetPoint("BOTTOMRIGHT", plate, "TOPRIGHT", 0, -PLATE_TOP)
   hover:EnableMouse(true)
   hover:SetScript("OnEnter", CostTooltip)
   hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
   frame.costHover = hover
 
   local inset = ns.Sheet(frame)
-  inset:SetPoint("TOPLEFT", 10, -32 - 3 * HEADER_ROW)
+  inset:SetPoint("TOPLEFT", 10, -32 - 2 * HEADER_ROW - PLATE_GAP - PLATE_H - PLATE_GAP)
   inset:SetPoint("BOTTOMRIGHT", -10, 34)
   frame.inset = inset
 
@@ -2119,30 +2180,37 @@ local function Build()
   shop:Hide()
   frame.shop = shop
 
-  -- On the Steps band, at the right: count selling what the leveling makes to a vendor (the
-  -- user, 2026-12-03, comparing with a site that does). Off unless ticked; kept for the account.
-  local okSell, sellBox = pcall(CreateFrame, "CheckButton", nil, content, "UICheckButtonTemplate")
-  if okSell and sellBox then
-    sellBox:SetSize(20, 20)
-    sellBox:SetPoint("RIGHT", frame.stepsBand, "RIGHT", -4, 0)
-    sellBox:SetScript("OnClick", function(self) ns.Run("planSell", ns.PlanSetSell, self:GetChecked() and true or false) end)
-    local function tip(self)
+  -- The summary panel's bottom row: what becomes of what the leveling makes, three choices side
+  -- by side, each with what the goal then nets, to compare (the user, 2026-12-04: "id like to
+  -- compare selling crafts to a vendor vs. disenchanting crafts and selling on AH, too ... sell
+  -- crafts to vendor should be default"). A click picks one: the plan stays the same (always the
+  -- cheapest to buy), only the sell or disenchant steps and what comes back change.
+  frame.modes = {}
+  for i, mode in ipairs(ns.P.CRAFTS) do
+    local b = CreateFrame("Button", nil, frame.plate)
+    b.mode = mode
+    b.back = b:CreateTexture(nil, "BACKGROUND")
+    b.back:SetAllPoints()
+    b.back:SetColorTexture(1, 1, 1, 0.04)
+    b.lit = b:CreateTexture(nil, "BORDER")
+    b.lit:SetAllPoints()
+    b.lit:SetColorTexture(1, 0.82, 0, 0.16)
+    b.name = b:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    b.name:SetPoint("TOP", 0, -4)
+    b.name:SetText(MODES[mode].name)
+    b.net = b:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    b.net:SetPoint("BOTTOM", 0, 4)
+    b:SetScript("OnClick", function() ns.Run("planCrafts", ns.PlanSetCrafts, mode) end)
+    b:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:AddLine("Sell crafts to a vendor")
-      GameTooltip:AddLine("Counts what a vendor pays for the items you make while leveling, and picks the recipes "
-        .. "that cost least after selling them. The plan ends with what to sell. Cost is still the gold "
-        .. "you lay out; the figure after selling is beside it.", 1, 1, 1, true)
-      GameTooltip:AddLine("Off: the plan spends the least gold and sells nothing.", 0.7, 0.7, 0.7, true)
+      GameTooltip:AddLine(MODES[mode].title)
+      GameTooltip:AddLine(MODES[mode].tip, 1, 1, 1, true)
+      GameTooltip:AddLine("The figure is what this goal nets that way: the gold laid out less what comes back.", 0.7, 0.7, 0.7, true)
       GameTooltip:Show()
-    end
-    sellBox:SetScript("OnEnter", tip)
-    sellBox:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    sellBox.label = content:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    sellBox.label:SetPoint("RIGHT", sellBox, "LEFT", -2, 0)
-    sellBox.label:SetText("Sell crafts to a vendor")
-    sellBox:Hide()
-    sellBox.label:Hide()
-    frame.sellBox = sellBox
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    b:Hide()
+    frame.modes[i] = b
   end
 
   local okButton, clear = pcall(CreateFrame, "Button", nil, frame, "SharedButtonSmallTemplate")
@@ -2220,9 +2288,6 @@ function Refresh()
     if not hasGoals or i > goalRows then box.ShowCount(nil) end
   end
   window.headerRows = goalRows
-  window.summary:ClearAllPoints()
-  window.summary:SetPoint("TOPLEFT", HEADER_LEFT + 8, -32 - (goalRows + 1) * HEADER_ROW - 6)
-  window.summary:SetPoint("RIGHT", window, "RIGHT", -HEADER_RIGHT - 4, 0)
   local icon = ProfessionIcon(plan.profession)
   if window.SetPortraitToAsset then
     window:SetPortraitToAsset(icon)
@@ -2230,10 +2295,48 @@ function Refresh()
     local portrait = window:GetPortrait()
     if portrait then portrait:SetTexture(icon) end
   end
-  window.summary:SetText(CostText(v) or v.summary or "")
+  -- The summary panel: figures when the goal's plan is worked out, else words.
+  local plate, parts = window.plate, CostParts(v)
+  local top = 32 + (goalRows + 1) * HEADER_ROW + PLATE_GAP
+  plate:ClearAllPoints()
+  plate:SetPoint("TOPLEFT", 10, -top)
+  plate:SetPoint("RIGHT", window, "RIGHT", -10, 0)
+  plate:SetHeight(PLATE_H)
+  plate.caption:SetShown(parts ~= nil)
+  plate.big:SetShown(parts ~= nil)
+  plate.haveCaption:SetShown(parts ~= nil)
+  plate.have:SetShown(parts ~= nil)
+  window.summary:SetShown(parts == nil)
+  if parts then
+    plate.caption:SetText(parts.caption)
+    plate.big:SetText(parts.big)
+    plate.have:SetText(parts.have)
+    window.summary:SetText(parts.line)
+  else
+    window.summary:SetText(v.summary or "")
+  end
+  -- The three choices for what's made, the one in use lit, each with what the goal nets.
+  local mode = ns.P.Crafts()
+  local compare = v.ready and v.target and type(v.target.compare) == "table" and v.target.compare or nil
+  local have = plate:GetWidth()
+  local wide = ((type(have) == "number" and have > 0) and have or (WIDTH - 20)) - 2 * PLATE_PAD
+  local each = (wide - 2 * MODE_GAP) / 3
+  for i, b in ipairs(window.modes) do
+    b:ClearAllPoints()
+    b:SetPoint("TOPLEFT", plate, "TOPLEFT", PLATE_PAD + (i - 1) * (each + MODE_GAP), -PLATE_TOP - 4)
+    b:SetSize(each, PLATE_ROW - 8)
+    b:SetShown(hasGoals)
+    b.lit:SetShown(b.mode == mode)
+    b.name:SetText((b.mode == mode and "|cffffd100" or GREY) .. MODES[b.mode].name .. "|r")
+    -- The one in use shows the header's own figure (what's left from here, fees included); the
+    -- others are moved by the same amount, so the three compare like for like.
+    local net = ns.PlanModeNet(compare, v.target and v.target.mode or mode, parts and parts.net, b.mode)
+    b.net:SetText(net == nil and (GREY .. (parts and "..." or "") .. "|r")
+      or (net > 0 and ("|cffff6060-" .. Money(net) .. "|r") or ("|cff40ff40+" .. Money(-net) .. "|r")))
+  end
   if window.inset then
     window.inset:ClearAllPoints()
-    window.inset:SetPoint("TOPLEFT", 10, -32 - (goalRows + 2) * HEADER_ROW)
+    window.inset:SetPoint("TOPLEFT", 10, -top - PLATE_H - PLATE_GAP)
     window.inset:SetPoint("BOTTOMRIGHT", -10, 34)
   end
 
@@ -2317,12 +2420,6 @@ function Refresh()
     window.stepsTitle:ClearAllPoints()
     window.stepsTitle:SetPoint("TOPLEFT", PAD + 4, -y - 5)
     window.stepsTitle:Show()
-    if window.sellBox then
-      local ui = ns.db and ns.db.account.ui
-      window.sellBox:SetChecked(ui ~= nil and ui.sellCrafts == true)
-      window.sellBox:Show()
-      window.sellBox.label:Show()
-    end
     y = y + BAND_H + 3
   else
     window.matsBand:Hide()
@@ -2334,7 +2431,6 @@ function Refresh()
     if window.noAuction then window.noAuction:Hide() end
     if window.matsHead then window.matsHead:Hide() end
     window.stepsTitle:Hide()
-    if window.sellBox then window.sellBox:Hide() window.sellBox.label:Hide() end
   end
 
   for i, step in ipairs(v.steps) do
@@ -2343,7 +2439,9 @@ function Refresh()
   end
   for i = used + 1, #rows do rows[i]:Hide() end
   window.content:SetHeight(math.max(10, y + 8))
-  local working = ns.Planner.Pending(plan) or (active and ns.Planner.Busy(active))
+  -- "Working it out..." only when there's nothing worked out to show for the goal picked, or
+  -- right after Refresh was pressed. Goals brought up to date behind the ones showing say nothing.
+  local working = ns.Planner.Pending(plan) or (active and refreshing[active]) or false
   local behind = false
   for _, step in ipairs(v.steps or {}) do
     if Behind(step) then behind = true end
@@ -2526,24 +2624,56 @@ function FollowProfession()
   -- (another profession's goals, say) stays as it is.
 end
 
--- The "Sell crafts to a vendor" tick box: saved for the account, and the goals are worked out
--- again with it (like Refresh: a plan under way is replaced).
-function ns.PlanSetSell(on)
+-- What a goal nets one of the three ways, for its cell. `shown` is the way the plan showing was
+-- worked out and `own` its header figure (what's left from here, fees included): that way
+-- shows `own`, the others are moved by the same amount so the three compare like for like.
+-- Lined up on the plan showing, not the choice just clicked: while a new choice is being worked
+-- out the old plan is still up (the user saw Disenchant read -5g, the vendor plan's figure,
+-- where it had said +12g).
+function ns.PlanModeNet(compare, shown, own, mode)
+  local net = compare and compare[mode]
+  if not net then return nil end
+  if own and compare[shown] then net = net + (own - compare[shown]) end
+  return net
+end
+
+-- What becomes of what the leveling makes ("vendor", "disenchant", "keep"): saved for the
+-- account. "vendor" and "disenchant" are one plan (the one that costs least after a vendor has
+-- paid for what's made): between them only the step after each batch changes, and what comes
+-- back. "keep" is the plan that lays out the least gold. Both are worked out once per goal.
+function ns.PlanSetCrafts(mode)
   local ui = ns.db and ns.db.account.ui
-  if not ui then return end
-  ui.sellCrafts = on and true or nil
-  ns.PlanRefresh()
+  if not ui or not MODES[mode] or ns.P.Crafts() == mode then return end
+  local cross = ns.P.RouteOf(ns.P.Crafts()) ~= ns.P.RouteOf(mode)
+  ui.crafts = mode
+  ui.sellCrafts = nil
+  if not active then Plan() end
+  if cross then
+    -- Steps the window added for the other route (bank, auction stop, folded buys) go with it.
+    for _, plan in pairs(ns.Planner.Plans()) do
+      plan.bankSteps, plan.auctionSteps, plan.folds = nil, nil, nil
+    end
+  end
+  ns.MarkDirty("plan")
+  ns.Planner.Switch(active)
+  ForgetViews()
+  Refresh()
+  ns.PlanCheck()
 end
 
 -- Works the goals that are showing out again, from what you have right now.
 function ns.PlanRefresh()
   if not active then Plan() end
-  if active then ns.Planner.Rebuild(active) end
+  if active then
+    refreshing[active] = true
+    ns.Planner.Rebuild(active, true)
+  end
   Refresh()
 end
 
 -- Called when a profession's goals, or a goal's plan, have been worked out.
 function ns.PlanUpdated(profession, rebuilt)
+  if rebuilt then refreshing[profession] = nil end
   ForgetViews()
   if profession == active then
     -- A dropdown left open would go on showing the goals as they were.

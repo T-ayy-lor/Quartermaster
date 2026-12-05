@@ -4,7 +4,7 @@ A profession companion for World of Warcraft: Forever. Pick a goal (a skill leve
 gear upgrade) and it works out the cheapest way there from what you own, vendor and trainer
 prices, and auction prices. The steps tick themselves off as you go.
 
-**Version 1.2.0.**
+**Version 1.3.0.**
 
 ## Requirements
 
@@ -33,10 +33,21 @@ Download `Quartermaster-<version>.zip` from the
 profession window opens it right beside that window, on that profession, and closes it again. **Refresh** works the
 plan out again.
 
-Plans spend the least gold and sell nothing. Tick **Sell crafts to a vendor** (on the Steps heading) to
-count what a vendor pays for the items you make while leveling: the plan then picks the recipes that cost
-least after selling them, adds a sell step after each batch, and shows the cost after selling beside the
-gold you lay out.
+The summary at the top shows the **net cost**: the gold you lay out less what the items you make while
+leveling bring back. Three choices sit under it, each with what the goal nets that way, so you can compare:
+
+- **Sell to a vendor** (the default): the recipes that cost least after a vendor has paid for what you make.
+  Some crafts vendor for more than their materials cost, so this usually nets far less than it lays out.
+- **Disenchant**: the same plan and the same spend, with a "Disenchant" step instead of "Sell" wherever the
+  dust, essences and shards fetch more at the auction house than a vendor pays (from Wowhead's WoW Forever
+  disenchant records). Switching between these two is instant and keeps your progress.
+- **Keep them**: sell nothing, so the recipes that take the least gold to buy.
+
+Both plans are worked out once when you pick a goal; a click then just shows the one you chose.
+
+Plans are worked out again by themselves only when something that can change the cheapest route does: new
+auction prices, a recipe or rank learned, a vendor or trainer seen for the first time. Gold, bags and skill
+points never do it, and a plan you've started stays as it is until you press **Refresh**.
 
 Curious about a profession you don't have? Pick it under "Professions you haven't learned" in
 the profession dropdown to see what any skill level would cost, starting from learning it.

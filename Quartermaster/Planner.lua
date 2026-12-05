@@ -185,21 +185,84 @@ function P.SellPrice(item)
   return nil
 end
 
--- Whether skill plans count selling what they make to a vendor (the plan window's tick box;
--- PlannerJobs.lua reads the saved setting). Off unless the player turns it on.
-function P.SellCrafts() return false end
+-- What becomes of what a skill plan makes (the plan window's three choices; PlannerJobs.lua
+-- reads the saved setting): "vendor" sells it to a vendor, "disenchant" disenchants what can be
+-- and sells the dust, essences and shards at the auction house (the rest to a vendor), "keep"
+-- sells nothing. There are two routes, not three (P.RouteOf): "sell", for the first two, is the
+-- one that costs least after a vendor has paid for what's made (a vendor's price is certain:
+-- it's what makes a recipe like Raptor Hide Harness, which vendors for more than its materials
+-- cost, the way to level); "keep" is the one that lays out the least gold. Disenchanting never
+-- changes the route: it's the "sell" route with what pays more disenchanted disenchanted (the
+-- user, 2026-12-04: "there should be no difference in plan or cost between vendoring and
+-- disenchanting"; auction prices of dust are too shaky to pick recipes by).
+P.CRAFTS = { "vendor", "disenchant", "keep" }
+function P.Crafts() return "keep" end
+function P.RouteOf(mode) return (mode == nil or mode == "keep") and "keep" or "sell" end
 
--- What the crafts a skill plan makes are worth at a vendor: item -> price, for everything the
--- recipes make that no recipe uses as a material (those stay, to be used).
-function P.Sellable(recipes)
-  local used, out = {}, {}
+-- What disenchanting one of an item gives on average: { { item, n } } (n: how many, the chance
+-- counted in), or nil when it can't be disenchanted. From Wowhead's Forever disenchant records
+-- (ns.disenchant in Recipes.lua, by quality, armor or weapon, and item level), not Classic's table.
+function P.DisenchantYield(item)
+  local fact = ns.itemFacts and ns.itemFacts[item]
+  local d, data = fact and fact.d, ns.disenchant
+  if not d or type(data) ~= "table" then return nil end
+  local bands = data[d[2] * 10 + d[3]]
+  if not bands then return nil end
+  for _, band in ipairs(bands) do
+    if d[1] >= band[1] and d[1] <= band[2] then
+      local out = {}
+      for i = 3, #band, 2 do out[#out + 1] = { item = band[i], n = band[i + 1] } end
+      return out
+    end
+  end
+  return nil
+end
+
+-- What disenchanting one is likely worth: what it gives at the lowest auction price, less the
+-- auction house's 5%. Nil when it can't be disenchanted or nothing it gives has a price.
+function P.DisenchantValue(item)
+  local yields = P.DisenchantYield(item)
+  if not yields then return nil end
+  local total = 0
+  for _, y in ipairs(yields) do
+    local entry = P.PriceEntry(y.item)
+    local price = type(entry) == "table" and entry.m or nil
+    if type(price) == "number" and price > 0 then total = total + y.n * price * 0.95 end
+  end
+  if total <= 0 then return nil end
+  return floor(total + 0.5), yields
+end
+
+-- What one of an item brings back that way: copper, "vendor" or "disenchant", and what
+-- disenchanting gives. Nil when it brings nothing ("keep", or nobody pays for it). "disenchant"
+-- is whichever pays more for that item: what can't be disenchanted goes to a vendor.
+function P.Worth(item, mode)
+  if not item or mode == "keep" or mode == nil then return nil end
+  local vendor = P.SellPrice(item)
+  if mode == "disenchant" then
+    local de, yields = P.DisenchantValue(item)
+    if de and de > (vendor or 0) then return de, "disenchant", yields end
+  end
+  if vendor then return vendor, "vendor" end
+  return nil
+end
+
+-- What the crafts a skill plan makes bring back, for everything the recipes make that no recipe
+-- uses as a material (those stay, to be used): item -> copper for one, and item -> how
+-- ({ how = "vendor" } or { how = "disenchant", yields }).
+function P.Sellable(recipes, mode)
+  local used, out, how = {}, {}, {}
+  if mode == "keep" then return out, how end
   for _, r in ipairs(recipes) do
     for _, reagent in ipairs(r.reagents) do used[reagent[1]] = true end
   end
   for _, r in ipairs(recipes) do
-    if r.item and not used[r.item] and out[r.item] == nil then out[r.item] = P.SellPrice(r.item) end
+    if r.item and not used[r.item] and out[r.item] == nil then
+      local each, way, yields = P.Worth(r.item, mode)
+      if each then out[r.item], how[r.item] = each, { how = way, yields = yields } end
+    end
   end
-  return out
+  return out, how
 end
 
 -- The character level an item needs: recorded, or asked from the game (PlannerJobs.lua), or nil.
@@ -262,6 +325,9 @@ P.Better = better
 -- vendor replaces it with the real one.
 function P.VendorGuess() return nil end
 function P.NearestSeller() return nil end
+-- Whether a vendor your faction can use sells an item (a pattern): true, false (vendors sell it,
+-- none of them to you), nil when there's nothing to ask (PlannerJobs.lua asks Questie).
+function P.Sold() return nil end
 
 -- Where an NPC that hasn't been recorded stands, from another addon's data: a list of
 -- { map, x, y, name }, or nil. (PlannerJobs.lua asks Questie when it's installed.)
@@ -1057,6 +1123,9 @@ function P.BuildRecipes(key, profession, includeAHPatterns, market)
             end
             local shelf = scroll and fromVendor and not costs and ns.itemFacts and ns.itemFacts[scroll]
               and ns.itemFacts[scroll].b or nil
+            -- Only the other faction's vendors sell it (Pattern: Raptor Hide Harness is Tunkk's, in
+            -- Hammerfall): not a vendor's price for you. The auction house, if it's there.
+            if shelf and P.Sold(key, scroll) == false then shelf = nil end
             local ahPrice = scroll and includeAHPatterns and P.Price(scroll) or nil
             if dataVendor then
               learn = { how = "vendor", cost = dataGold, skill = required, item = scroll, data = { dataVendor },
@@ -1263,7 +1332,8 @@ function Run:craftOnce(recipe, skill, inv, ops)
   return gold, soft, crafts
 end
 
--- What a vendor pays for that many crafts of a recipe, when the plan counts selling them.
+-- What that many crafts of a recipe bring back, when the plan nets what's made against its
+-- cost (self.sell: item -> copper for one).
 function Run:back(recipe, crafts)
   local price = self.sell and recipe.item and self.sell[recipe.item]
   return price and price * recipe.makes * crafts or 0
@@ -1291,7 +1361,7 @@ function Run:score(recipe, skill, target)
     for i = #scratch, 1, -1 do scratch[i] = nil end
     local g, soft, crafts = self:craftOnce(recipe, s, inv, scratch)
     if not g then break end
-    -- With selling counted, what a vendor pays for these crafts comes off.
+    -- With selling counted, what these crafts bring back comes off.
     total = total + g + soft - self:back(recipe, crafts)
     s = s + recipe.points
     local avg = total / (s - skill)
@@ -1439,14 +1509,21 @@ function P.PlanSkill(key, profession, target, opts)
   local owned = {}
   for item, e in pairs(ownedFull) do owned[item] = e.total end
 
-  -- Selling what's made to a vendor, when asked for: the walk then goes for the least gold after
-  -- the vendor has paid, not the least laid out.
-  local sell = opts.sell and P.Sellable(recipes) or nil
+  -- Selling what's made, when asked for (opts.sell: "vendor" or "disenchant"): the walk then goes
+  -- for the least gold after a vendor has paid for the crafts, not the least laid out. Always a
+  -- vendor's price, for both: disenchanting only changes what's reported to come back (sells,
+  -- cost.back), never the route.
+  local sell, sellHow, walkSell
+  if opts.sell and opts.sell ~= "keep" then
+    local mode = opts.sell == true and "vendor" or opts.sell
+    sell, sellHow = P.Sellable(recipes, mode)
+    walkSell = mode == "vendor" and sell or P.Sellable(recipes, "vendor")
+  end
   local run, reached, bestGold
   local function walks(mats)
     for _, weight in ipairs(opts.weights or OWNED_WEIGHTS) do
       local trial = P.NewRun(recipes, market, owned, weight, opts.noMake, nil, mats)
-      trial.sell = sell
+      trial.sell = walkSell
       local got = trial:walk(skill, target)
       local trials = { { trial, got } }
       -- A recipe the walk ends up learning is paid for either way. Walk again with those counted
@@ -1457,7 +1534,7 @@ function P.PlanSkill(key, profession, target, opts)
       end
       if any then
         local again = P.NewRun(recipes, market, owned, weight, opts.noMake, paid, mats)
-        again.sell = sell
+        again.sell = walkSell
         trials[2] = { again, again:walk(skill, target) }
       end
       for _, t in ipairs(trials) do
@@ -1530,12 +1607,19 @@ function P.PlanSkill(key, profession, target, opts)
   final.whole = true
   local buys, uses, makes = {}, {}, {}
   local makeOrder = {}
+  -- What some recipe uses as a material stays to be used; the rest of what's made can go.
+  local material = {}
+  for _, r in ipairs(recipes) do
+    for _, reagent in ipairs(r.reagents) do material[reagent[1]] = true end
+  end
   for _, st in ipairs(stretches) do
     local r = bySpell[st.spell]
     final.learned[r.spell] = true
     st.crafts = whole(st.expected)
     st.difficulty, st.reagents = r.difficulty, r.reagents
     st.makes1 = r.makes ~= 1 and r.makes or nil -- how many one craft makes, when not one
+    -- How many these crafts leave to sell, disenchant or keep (the window's three choices).
+    st.out = (r.item and not material[r.item]) and whole(r.makes * st.crafts) or nil
     local ops = {}
     for _, l in ipairs(st.pre or {}) do final.learned[l.spell] = true end
     -- The camp station these crafts are made beside: one, before the first stretch that needs it.
@@ -1760,7 +1844,8 @@ function P.PlanSkill(key, profession, target, opts)
       if price then
         local row = sellBy[r.item]
         if not row then
-          row = { item = r.item, name = names(r.item), n = 0, each = price, total = 0 }
+          row = { item = r.item, name = names(r.item), n = 0, each = price, total = 0,
+            how = sellHow[r.item].how, yields = sellHow[r.item].yields }
           sellBy[r.item] = row
           sells[#sells + 1] = row
         end

@@ -6,13 +6,29 @@
 --   Planner.Plans()                 every profession's goals, by profession name
 --   Planner.Want(profession)        make sure its goals, and the plan of the goal that's picked,
 --                                   are worked out and up to date
---   Planner.Rebuild(profession)     work them out again from scratch
--- A profession's goals are worked out again when the plan window is shown or a goal is picked
--- and something they depend on has changed since (bags, bank, gold, skill, recipes, vendors,
--- trainers, auction prices). While you're working through a plan it's left alone, so its steps
--- tick off instead of shifting under you.
--- What's saved is only what you chose: QuartermasterDB.chars[key].planPrefs[profession] =
--- { selected = goal id, picked = several goal ids }.
+--   Planner.Rebuild(profession)     work them out again from scratch (Refresh)
+--   Planner.Switch(profession)      another choice for what's made (vendor, disenchant, keep)
+--
+-- WHEN PLANS ARE WORKED OUT. Working a profession out takes seconds, so it's done as seldom as
+-- it can be, and never when the answer is already there:
+--   * A profession's goals are listed once a session. They're listed again only when what makes a
+--     route the cheapest has changed since: new auction prices (after a visit to the auction
+--     house in which a price the plans looked at changed), a recipe learned, a profession or
+--     rank learned, a vendor or trainer opened for the first time, a level gained. And only
+--     when the window is next shown or a goal is picked, never while you're part-way through a
+--     plan. Refresh always does it.
+--   * Gold, bags, bank, mail and skill points never do it: the window counts those live, and a
+--     goal picked later is worked out from what you hold at that moment.
+--   * A goal's plan is worked out the first time it's picked, and then kept for the session.
+--   * What's done with the crafts comes down to two routes: selling them (to a vendor, or
+--     disenchanted: the same route, only the step after each batch differs) and keeping them.
+--     The other route is worked out once, behind the window, after the picked goal's own
+--     (Compare), so picking any of the three choices then shows what's there.
+--   * The goals showing stay up while newer ones are worked out behind them.
+--   * The plan you had picked comes back at once after /reload or logging in (it's saved at
+--     logout), while the goal list is worked out behind it.
+-- What's saved: QuartermasterDB.chars[key].planPrefs[profession] = { selected = goal id,
+-- picked = several goal ids, counts, kept = the picked goal's plan as worked out }.
 
 local _, ns = ...
 
@@ -115,10 +131,16 @@ end
 -- Places: where you are, how far things are, and where unrecorded NPCs stand
 ----------------------------------------------------------------------
 
--- The plan window's "Sell crafts" tick box, kept for the account.
-function P.SellCrafts()
+-- What becomes of what a skill plan makes: the plan window's choice, kept for the account.
+-- Selling to a vendor unless another is picked (the user, 2026-12-04: "sell crafts to vendor
+-- should be default").
+function P.Crafts()
   local ui = ns.db and ns.db.account and ns.db.account.ui
-  return ui ~= nil and ui.sellCrafts == true
+  local mode = ui and ui.crafts
+  for _, known in ipairs(P.CRAFTS) do
+    if mode == known then return mode end
+  end
+  return "vendor"
 end
 
 function P.Here()
@@ -416,6 +438,33 @@ function P.NearestSeller(key, item, known)
     zone = info and info.name or nil }
 end
 
+-- Whether a vendor your faction can use sells an item, from Questie's data: true, false (vendors
+-- sell it, none of them to your faction), nil when Questie isn't there or lists no vendor.
+local soldCache = {}
+function P.Sold(key, item)
+  if key ~= ns.PlayerKey() or item == nil then return nil end
+  if not (type(QuestieLoader) == "table" and QuestieLoader.ImportModule) then return nil end
+  local have = soldCache[item]
+  if have == nil then
+    have = "unknown"
+    local ok, out = pcall(function()
+      local db = QuestieLoader:ImportModule("QuestieDB")
+      local ids = db.QueryItemSingle(item, "vendors")
+      if type(ids) ~= "table" or #ids == 0 then return nil end
+      local mine = (P.Info(key).faction or ""):sub(1, 1) -- "A" or "H"
+      for i = 1, #ids do
+        local friendly = db.QueryNPCSingle(ids[i], "friendlyToFaction")
+        if type(friendly) ~= "string" or mine == "" or friendly:find(mine, 1, true) then return "yes" end
+      end
+      return "no"
+    end)
+    if ok and out then have = out end
+    soldCache[item] = have
+  end
+  if have == "yes" then return true elseif have == "no" then return false end
+  return nil
+end
+
 -- The same, with its price: the game's own vendor price (built in), else an estimate (4x what a
 -- vendor pays for it), for ordinary goods with no price known at all.
 function P.VendorGuess(key, item)
@@ -447,10 +496,33 @@ Planner.Prefs = Prefs
 -- Every profession's goals
 ----------------------------------------------------------------------
 
--- Goals that haven't been worked out yet: an empty list that says so.
+-- Goals that haven't been worked out yet: an empty list that says so. When the plan you had
+-- picked was kept at logout, it's put in at once (preview), so after /reload or logging in the
+-- window shows your plan straight away while the goal list is worked out behind it. The kept
+-- tables themselves are used, so what ticks off meanwhile carries over when Build restores them.
 local function Stub(profession)
-  return { profession = profession, title = profession .. " goals", targets = {}, groups = {}, levels = {},
+  local stub = { profession = profession, title = profession .. " goals", targets = {}, groups = {}, levels = {},
     stub = true, summary = "Working out your " .. profession .. " goals..." }
+  local c = ns.Char()
+  local prefs = c and type(c.planPrefs) == "table" and c.planPrefs[profession]
+  local kept = type(prefs) == "table" and prefs.kept
+  if type(kept) == "table" and kept.id ~= nil and kept.id ~= "multi" and prefs.selected == kept.id
+    and type(kept.target) == "table" and type(kept.level) == "table" and kept.levelKey ~= nil
+    and kept.level.v == G.LEVEL_FORMAT
+    and (kept.level.mode == nil or P.RouteOf(kept.level.mode) == P.RouteOf(P.Crafts())) then
+    kept.target.planned, kept.target.no = true, nil
+    stub.key = ns.PlayerKey()
+    stub.targets, stub.selected = { kept.target }, kept.id
+    stub.levels, stub.plans = { [kept.levelKey] = kept.level }, {}
+    stub.items = type(kept.items) == "table" and kept.items or {}
+    if type(kept.usedMats) == "table" then stub.usedMats = { [tostring(kept.id)] = kept.usedMats } end
+    stub.counts = type(prefs.counts) == "table" and prefs.counts or {}
+    stub.mode = kept.level.mode
+    stub.preview = true
+    -- Kept as "vendor" and now "disenchant", or the other way: the same route, its sell steps swapped.
+    G.Switch(stub, P.Crafts())
+  end
+  return stub
 end
 
 -- Every profession this character has, each with its goals (a stub until they're worked out).
@@ -543,7 +615,12 @@ local function Queued(key)
   return false
 end
 
-local function Enqueue(key, fn, done, failed)
+-- restart: one already being worked out is dropped and begun again (Refresh, or the "Sell
+-- crafts" tick box: what it was started with no longer holds). Without it a request made
+-- while the same job runs was lost, so a box ticked while the plan was still being worked out
+-- did nothing.
+local function Enqueue(key, fn, done, failed, restart)
+  if restart and running and running.key == key then running = nil end
   if Queued(key) then return end
   queue[#queue + 1] = { key = key, fn = fn, done = done, failed = failed }
   Start()
@@ -616,6 +693,10 @@ local function Restore(plan, kept)
   if type(kept.target) ~= "table" or type(kept.level) ~= "table" or kept.levelKey == nil then return false end
   -- Kept for another count of crafts: worked out again.
   if kept.count ~= nil and kept.count ~= G.Count(plan, kept.id) then return false end
+  -- Kept by a version that laid its steps out another way, or for the other route (selling what's
+  -- made against keeping it): worked out again.
+  if kept.level.v ~= G.LEVEL_FORMAT then return false end
+  if kept.level.mode ~= nil and P.RouteOf(kept.level.mode) ~= P.RouteOf(P.Crafts()) then return false end
   if kept.id == "multi" then
     if not plan.multi then return false end
     plan.multi = kept.target
@@ -638,8 +719,13 @@ local function Restore(plan, kept)
     plan.usedMats = type(plan.usedMats) == "table" and plan.usedMats or {}
     plan.usedMats[tostring(kept.id)] = kept.usedMats
   end
-  -- Picking another goal works everything out afresh (the kept steps belong to this one).
+  -- The level's steps came back without the skill plan behind them (plan.plans): a goal that
+  -- needs that is worked out afresh (levelPlan in PlannerGoals.lua).
   plan.restored = kept.id
+  plan.mode = kept.level.mode or plan.mode
+  -- Its figures for the other route came back with it, but not that route's plan: it's made
+  -- again behind the window (Compare), so switching to it is at once here too.
+  t.compared = nil
   return true
 end
 
@@ -656,10 +742,24 @@ ns.On("PLAYER_LOGOUT", function()
   end
 end)
 
+-- Which professions the character has and each one's rank: a skill point isn't a change.
+local function Ranks()
+  local c = ns.Char()
+  local list = c and c.professions and c.professions.list
+  local parts = {}
+  for name, prof in pairs(type(list) == "table" and list or {}) do
+    parts[#parts + 1] = tostring(name) .. ":" .. tostring(type(prof) == "table" and prof.max or "")
+  end
+  table.sort(parts)
+  return table.concat(parts, ",")
+end
+local ranks -- as they stood when goals were last worked out, or last seen to change
+
 -- Works a profession's goals out from scratch, then the plan of the goal that's picked.
 local function Build(profession)
   local key = ns.PlayerKey()
   RecordNow()
+  ranks = ranks or Ranks()
   local built = version
   local plan = G.Catalog(key, profession)
   if not plan then
@@ -692,36 +792,109 @@ local function Build(profession)
     prefs.kept = nil
     if plan.selected then G.PlanGoal(plan, plan.selected) end
   end
+  -- A plan kept as "vendor" shows as "disenchant" if that's the choice now, and the other way.
+  G.Switch(plan, P.Crafts())
   plans[profession] = plan
 end
 
-function Planner.Rebuild(profession)
+-- Once the picked goal's plan is worked out, its other route (selling what's made against
+-- keeping it) is worked out too, after it and behind the window, so all three choices can be
+-- compared and switching to any of them is at once.
+local function Compare(profession)
+  local plan = plans[profession]
+  if not plan or plan.fixed or plan.stub or plan.gathering or not plan.selected or plan.selected == "multi" then return end
+  for _, t in ipairs(plan.targets or {}) do
+    if t.id == plan.selected and t.planned and t.level and not t.compared then
+      Enqueue("compare:" .. profession, function()
+        local now = plans[profession]
+        if now and now == plan and now.selected then G.Compare(now, now.selected) end
+      end, function()
+        if ns.PlanUpdated then ns.PlanUpdated(profession) end
+      end)
+    end
+  end
+end
+
+-- Brings a worked-out profession round to the choice now in use for what's made. Between
+-- "vendor" and "disenchant" that's a matter of swapping sell steps. To or from "keep" it's the
+-- other route: the picked goal is put together on the spot when that route's skill plan is
+-- already there (the comparison made it), else it's left for a goal job.
+local function Settle(profession)
+  local plan = plans[profession]
+  if not plan or plan.fixed or plan.stub or plan.gathering then return end
+  local mode = P.Crafts()
+  local cross = plan.mode ~= nil and P.RouteOf(plan.mode) ~= P.RouteOf(mode)
+  if cross then
+    -- A plan kept from before a /reload was for the other route.
+    local c = P.Char(ns.PlayerKey())
+    local prefs = c and type(c.planPrefs) == "table" and c.planPrefs[profession]
+    if type(prefs) == "table" then prefs.kept = nil end
+  end
+  if G.Switch(plan, mode) and cross and plan.selected and plan.selected ~= "multi" then
+    local ok, err = pcall(G.PlanGoal, plan, plan.selected)
+    if not ok then ns.Error("planner switch:" .. profession, err) end
+  end
+end
+
+-- After a job for a profession ends: it's brought round to the choice in use (it may have
+-- changed while the job ran), the window is told, the picked goal is planned if it isn't yet,
+-- and its other route is compared.
+local function Finished(profession, rebuilt)
+  Settle(profession)
+  if ns.PlanUpdated then ns.PlanUpdated(profession, rebuilt) end
+  Planner.Want(profession, true)
+  Compare(profession)
+end
+
+-- Works a profession's goals out from scratch, behind whatever is showing. restart: one being
+-- worked out now is dropped and begun again (Refresh).
+function Planner.Rebuild(profession, restart)
   local plan = plans[profession]
   if plan and plan.fixed then return end
   if not P.Prof(ns.PlayerKey(), profession) then return end
-  local function updated()
+  Enqueue("build:" .. profession, function() Build(profession) end, function()
     -- True: the goal list itself is new, so an open dropdown showing the old one is closed.
-    if ns.PlanUpdated then ns.PlanUpdated(profession, true) end
-  end
-  Enqueue("build:" .. profession, function() Build(profession) end, updated, function()
+    Finished(profession, true)
+  end, function()
     -- It went wrong: say so in the window instead of "working it out" forever.
     local now = plans[profession]
     if now and now.stub then
       now.failed = true
       now.summary = "Something went wrong working out these goals. The error is saved for a bug report."
     end
-    updated()
-  end)
+    if ns.PlanUpdated then ns.PlanUpdated(profession, true) end
+  end, restart)
 end
 
--- Makes sure a profession's goals are worked out and up to date, and the picked goal planned.
--- keep: the picked goal's plan is under way, so it stays as it was worked out (what was the
--- cheapest route when you started must not turn into another one after you've bought for it).
+-- Another of the three choices for what's made was picked (P.Crafts() already says which).
+-- Every profession is brought round to it. Nothing is worked out for "vendor" against
+-- "disenchant" (one route), nor for "keep" once a goal has been compared; a goal whose other
+-- route isn't there yet is planned by itself (the goal list stays as it is).
+function Planner.Switch(profession)
+  for name, plan in pairs(plans) do
+    if plan.stub then
+      if plan.preview and plan.mode ~= nil then
+        if P.RouteOf(plan.mode) == P.RouteOf(P.Crafts()) then
+          G.Switch(plan, P.Crafts())
+        else
+          -- The plan kept from last time was for the other route: it isn't shown as this one.
+          plan.preview, plan.targets, plan.selected, plan.levels = nil, {}, nil, {}
+        end
+      end
+    elseif not Queued("build:" .. name) and not Queued("goal:" .. name) then
+      Settle(name)
+    end
+  end
+  if profession then Planner.Want(profession, true) end
+end
+
+-- Makes sure a profession's goals are worked out, and the picked goal planned.
+-- keep: the goals stay as they were worked out even if something has changed since (a plan
+-- you're part-way through must not turn into another route after you've bought for it).
 function Planner.Want(profession, keep)
   local plan = profession and plans[profession]
   if not plan or plan.fixed then return end
-  if plan.stub or (plan.version ~= version and not keep)
-    or (plan.restored ~= nil and plan.selected ~= plan.restored) then
+  if plan.stub or (plan.version ~= version and not keep) then
     Planner.Rebuild(profession)
     return
   end
@@ -734,11 +907,17 @@ function Planner.Want(profession, keep)
     if t.id == id and not t.planned and not t.no and t.level then
       if not Queued("build:" .. profession) then
         Enqueue("goal:" .. profession, function()
-          -- The goal picked by the time this runs.
+          -- The goal picked by the time this runs, from what you hold and your skill right now
+          -- (the goal list may be from earlier in the session).
           local now = plans[profession]
-          if now and now == plan and now.selected then G.PlanGoal(now, now.selected) end
+          if now and now == plan and now.selected then
+            RecordNow()
+            local prof = P.Prof(now.key, profession)
+            if prof and not now.gathering then now.skill, now.cap = prof.skill or now.skill, prof.max or now.cap end
+            G.PlanGoal(now, now.selected)
+          end
         end, function()
-          if ns.PlanUpdated then ns.PlanUpdated(profession) end
+          Finished(profession)
         end, function()
           -- It went wrong: the goal says so instead of "working it out" forever.
           for _, goal in ipairs(targets) do
@@ -757,7 +936,7 @@ end
 -- True when the goal showing is still being worked out.
 function Planner.Pending(plan)
   if not plan or plan.fixed then return false end
-  if plan.stub then return not plan.failed end
+  if plan.stub and not plan.preview then return not plan.failed end
   if plan.selected == "multi" then
     local m = plan.multi
     return m ~= nil and not m.planned and not m.no
@@ -772,15 +951,49 @@ end
 -- When plans go out of date
 ----------------------------------------------------------------------
 
--- Every change to something recorded that plans are made from.
-local DEPENDS = { info = true, professions = true, bags = true, bank = true, accountBank = true, mail = true,
-  currencies = true, recipes = true, knownRecipes = true, vendors = true, trainers = true, gear = true }
+-- Only what can change which route is cheapest (see the top of this file). Gold, bags, bank,
+-- mail, currencies and gear are left out on purpose: they change all the time, the window
+-- counts them live, and working everything out again for them is what made the window say
+-- "working it out" over and over (the user, 2026-12-04: "that should hardly happen. maybe once
+-- per new auctionator data").
+-- The profession window's recipe list tells the planner itself when the recipes in it change
+-- (Professions.lua): its record also holds the skill, which changes with every point.
+local DEPENDS = { knownRecipes = true, vendors = true, trainers = true }
+
 local markDirty = ns.MarkDirty
 function ns.MarkDirty(section)
-  if DEPENDS[section] then version = version + 1 end
+  if DEPENDS[section] then
+    version = version + 1
+  elseif section == "professions" then
+    local now = Ranks()
+    if ranks ~= nil and now ~= ranks then version = version + 1 end
+    ranks = now
+  end
   return markDirty(section)
 end
 
--- Auction prices can have changed after a visit (Auctionator scans there).
-ns.On("AUCTION_HOUSE_CLOSED", Planner.Touch)
-ns.On("PLAYER_MONEY", Planner.Touch)
+-- Auction prices: every price the plans looked at is noted, and after a visit to the auction
+-- house (Auctionator records prices there) the plans are out of date only if one has changed.
+local priceEntry, looked = P.PriceEntry, {}
+function P.PriceEntry(item)
+  local entry = priceEntry(item)
+  if item ~= nil then looked[item] = type(entry) == "table" and entry.m or false end
+  return entry
+end
+
+function Planner.PricesChanged()
+  for item, was in pairs(looked) do
+    local entry = priceEntry(item)
+    if (type(entry) == "table" and entry.m or false) ~= was then return true end
+  end
+  return false
+end
+
+ns.On("AUCTION_HOUSE_CLOSED", function()
+  if Planner.PricesChanged() then
+    for item in pairs(looked) do looked[item] = nil end
+    Planner.Touch()
+  end
+end)
+-- A level gained changes which recipes are listed.
+ns.On("PLAYER_LEVEL_UP", Planner.Touch)

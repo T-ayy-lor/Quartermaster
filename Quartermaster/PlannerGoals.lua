@@ -163,8 +163,6 @@ local function delivery(plan, key, market)
   for _, l in ipairs(plan.learns) do
     if not l.tool and not learnAt[l.spell] then learnAt[l.spell] = l end
   end
-  local sellEach = {}
-  for _, row in ipairs(plan.sells or {}) do sellEach[row.item] = row.each end
   local ranks, nextRank = list(plan.ranks), 1
   for index, st in ipairs(plan.stretches) do
     -- A rank is trained right before the first crafts that go past its cap.
@@ -209,17 +207,10 @@ local function delivery(plan, key, market)
       title = "Craft " .. st.name,
       sub = ("Until %s %d, %s%d craft%s"):format(plan.profession, st.to, about, st.crafts, plural(st.crafts)),
       icon = st.item, n = st.crafts,
+      -- How many of what it makes are left to sell, disenchant or keep (G.SetMode adds that step).
+      out = st.out, product = st.out and st.name or nil,
       -- For bad luck, worked out live in the window: how the recipe's chances go, and what one takes.
       diff = st.difficulty and copy(st.difficulty) or nil, reagents = st.reagents and copy(st.reagents) or nil }
-    -- Selling what these crafts made, when the plan counts it: right after them, at any vendor,
-    -- so the bags empty and the gold is there for what comes next.
-    local each = st.item and sellEach[st.item]
-    if each then
-      local n = whole((st.makes1 or 1) * st.crafts)
-      steps[#steps + 1] = { k = "sell", item = st.item, icon = st.item, n = n, near = "vendor",
-        title = ("Sell %d %s"):format(n, st.name),
-        sub = ("To any vendor, %s (%s each). Sell as your bags fill"):format(Money(n * each), Money(each)) }
-    end
   end
 
   local need = {}
@@ -248,10 +239,6 @@ local function delivery(plan, key, market)
   if plan.short > 0 then
     summary = summary .. (" %s short."):format(Money(plan.short))
   end
-  if plan.cost.back then
-    summary = summary .. (" A vendor pays %s for what you make: %s after selling."):format(Money(plan.cost.back),
-      Money(plan.cost.total - plan.cost.back))
-  end
   -- What the cheapest plan hides, and what to watch for.
   local notes = {}
   for _, t in ipairs(plan.tradeoffs) do
@@ -261,6 +248,114 @@ local function delivery(plan, key, market)
   return steps, mats, summary, notes
 end
 G.Delivery = delivery
+
+----------------------------------------------------------------------
+-- What becomes of what the leveling makes
+----------------------------------------------------------------------
+
+-- The window's three choices (P.CRAFTS) come down to two routes (P.RouteOf): "sell", the one
+-- that costs least after a vendor has paid for what's made, for "vendor" and "disenchant"; and
+-- "keep", the one that lays out the least gold. Within the "sell" route a choice only says what
+-- happens to each batch: a "Sell N X" or "Disenchant N X" step right after it, and what that
+-- brings back. So switching between vendor and disenchant swaps those steps in place, with
+-- everything else and all progress left as it is (G.SetMode); switching to or from "keep" shows
+-- the other route, which is worked out once per goal, behind the window (G.Compare).
+
+-- How a level's steps are laid out. A plan kept at logout by a version that planned another way
+-- (3: two routes, craft steps say what they leave, levels say their route) isn't put back.
+G.LEVEL_FORMAT = 3
+
+local SELL_NOTE = "Sell as your bags fill: what comes back goes toward the materials still to buy."
+
+-- What a level's crafts bring back that way, in copper (0 for "keep").
+local function backOf(entry, mode)
+  local total = 0
+  for _, step in ipairs(entry.steps or {}) do
+    if step.k == "craft" and step.out and step.icon then
+      local each = P.Worth(step.icon, mode)
+      if each then total = total + step.out * each end
+    end
+  end
+  return total
+end
+
+-- Makes a sell step (or the one already there) say what's done with that batch.
+local function sellStep(step, craft, each, how, yields)
+  local n, name = craft.out, craft.product or P.ItemName(craft.icon)
+  step.k, step.item, step.icon, step.n = "sell", craft.icon, craft.icon, n
+  step.how, step.back, step.yields = how, floor(n * each + 0.5), yields
+  if how == "disenchant" then
+    -- Disenchanted, and what that gives sold at the auction house.
+    local gives = {}
+    for _, y in ipairs(yields or {}) do gives[#gives + 1] = P.ItemName(y.item) end
+    step.near, step.map, step.x, step.y, step.where = nil, nil, nil, nil, nil
+    step.title = ("Disenchant %d %s"):format(n, name)
+    step.sub = ("Sell the %s at the auction house: about %s (%s each, after its cut)"):format(
+      #gives > 0 and table.concat(gives, ", ") or "materials", Money(n * each), Money(each))
+  else
+    step.near = "vendor"
+    step.title = ("Sell %d %s"):format(n, name)
+    step.sub = ("To any vendor, %s (%s each). Sell as your bags fill"):format(Money(n * each), Money(each))
+  end
+  return step
+end
+
+-- Turns one level's steps over to a choice: the sell step after each batch is rewritten, added
+-- or taken out, and the level says what comes back. Levels with no choice to make (gathering
+-- skills, plans put in by hand) have no mode and are left alone.
+function G.SetMode(entry, mode)
+  if type(entry) ~= "table" or type(entry.steps) ~= "table" or entry.mode == nil then return false end
+  local steps, out, back = entry.steps, {}, 0
+  for i, step in ipairs(steps) do
+    if step.k ~= "sell" then
+      out[#out + 1] = step
+      if step.k == "craft" and step.out and step.icon then
+        local each, how, yields = P.Worth(step.icon, mode)
+        if each then
+          -- The step that was there keeps what it knows (whether you've held the items).
+          local old = steps[i + 1]
+          old = old and old.k == "sell" and old.item == step.icon and old or {}
+          out[#out + 1] = sellStep(old, step, each, how, yields)
+          back = back + step.out * each
+        end
+      end
+    end
+  end
+  for i = 1, max(#steps, #out) do steps[i] = out[i] end
+  entry.mode = mode
+  entry.back = mode ~= "keep" and back or nil
+  entry.summary = entry.base or entry.summary
+  if entry.back then
+    entry.summary = entry.summary .. (" What you make brings back %s: %s after selling."):format(Money(entry.back),
+      Money((entry.cost or 0) - entry.back))
+  end
+  return true
+end
+
+-- What a goal nets each of the ways its level's route serves, into compare: the gold laid out
+-- less what comes back. total: the goal's whole cost with that level.
+local function compareInto(compare, entry, total)
+  for _, mode in ipairs(P.CRAFTS) do
+    if P.RouteOf(mode) == entry.route then compare[mode] = floor(total - backOf(entry, mode) + 0.5) end
+  end
+  return compare
+end
+
+-- Brings a worked-out goal round to its level's choice: what comes back, the note about
+-- selling, and the three figures to compare.
+local function settle(t, entry)
+  if type(t) ~= "table" or type(t.costs) ~= "table" or type(entry) ~= "table" or entry.mode == nil then return end
+  local costs = t.costs
+  costs.notes = type(costs.notes) == "table" and costs.notes or {}
+  for i = #costs.notes, 1, -1 do
+    if costs.notes[i] == SELL_NOTE then table.remove(costs.notes, i) end
+  end
+  costs.back = entry.back and floor(entry.back + 0.5) or nil
+  if costs.back then table.insert(costs.notes, 1, SELL_NOTE) end
+  t.mode = entry.mode
+  if t.kind == "skill" then t.summary = entry.summary end
+  t.compare = compareInto(type(t.compare) == "table" and t.compare or {}, entry, costs.total or 0)
+end
 
 ----------------------------------------------------------------------
 -- Where a recipe comes from
@@ -1689,18 +1784,39 @@ local function costsOf(level, skill, to, profession)
   if to > skill and (level.cost or 0) > 0 then
     out.parts[1] = { ("Leveling %s %d to %d"):format(profession, skill, to), floor(level.cost + 0.5) }
   end
-  -- Selling what the leveling makes to a vendor (only when the player ticked it): what comes back.
-  if level.back then
-    out.back = floor(level.back + 0.5)
-    out.notes[#out.notes + 1] = "Sell as your bags fill: what the vendor pays goes toward the materials still to buy."
-  end
+  -- What comes back from what the leveling makes is filled in by settle (it goes by the choice in use).
   for _, note in ipairs(list(level.notes)) do out.notes[#out.notes + 1] = note end
   return out
 end
 
--- The skill plan to one level, worked out once per catalog.
-local function levelPlan(plan, level)
-  if plan.levels[level] then return plan.levels[level], plan.plans[level] end
+-- A crafting profession's plan to a skill by the route that choice goes by (P.RouteOf: least
+-- net cost after a vendor has paid for the crafts, or least gold laid out), with the steps for
+-- what's done with the crafts (mode) put in after each batch.
+local function levelEntry(plan, level, mode)
+  local route = P.RouteOf(mode)
+  local skillPlan = P.PlanSkill(plan.key, plan.profession, level,
+    { market = plan.market, recipes = plan.recipes, skipped = plan.skipped, sell = route == "sell" and "vendor" or nil })
+  if not skillPlan then return nil end
+  local steps, mats, summary, notes = delivery(skillPlan, plan.key, plan.market)
+  local entry = { steps = steps, mats = mats, summary = summary, base = summary, to = skillPlan.to,
+    cost = skillPlan.cost.total, plan = skillPlan, notes = notes, mode = "keep", route = route, v = G.LEVEL_FORMAT }
+  G.SetMode(entry, mode)
+  return entry, skillPlan
+end
+
+-- The plan to a skill, worked out once and then shared by every goal that needs that skill.
+-- needPlan: the caller builds on the skill plan itself (a recipe goal's own steps), not only on
+-- its steps. A level put back from before a /reload has its steps but not the skill plan
+-- behind them: it's kept for a goal that needs only the steps, and worked out afresh (the
+-- goals standing on it with it) for one that needs more.
+local function levelPlan(plan, level, needPlan)
+  local have = plan.levels[level]
+  if have and (plan.plans[level] or not needPlan) then return have, plan.plans[level] end
+  if have then
+    for _, t in ipairs(plan.targets or {}) do
+      if t.level == level and t.planned then t.planned, t.compare, t.compared = nil, nil, nil end
+    end
+  end
   local key, profession, skill = plan.key, plan.profession, plan.skill
   local entry, skillPlan
   if plan.gathering then
@@ -1726,14 +1842,11 @@ local function levelPlan(plan, level)
       steps[#steps + 1] = rankStep(profession, rank)
     end
     upTo(level)
-    entry = { steps = steps, mats = {}, cost = 0, to = level,
+    entry = { steps = steps, mats = {}, cost = 0, to = level, v = G.LEVEL_FORMAT,
       summary = "Nothing to buy: this skill comes from " .. doing .. "." }
   else
-    skillPlan = P.PlanSkill(key, profession, level,
-      { market = plan.market, recipes = plan.recipes, skipped = plan.skipped, sell = P.SellCrafts() })
-    local steps, mats, summary, notes = delivery(skillPlan, key, plan.market)
-    entry = { steps = steps, mats = mats, summary = summary, to = skillPlan.to, cost = skillPlan.cost.total,
-      back = skillPlan.cost.back, plan = skillPlan, notes = notes }
+    plan.mode = plan.mode or P.Crafts()
+    entry, skillPlan = levelEntry(plan, level, plan.mode)
   end
   plan.levels[level], plan.plans[level] = entry, skillPlan
   return entry, skillPlan
@@ -1982,7 +2095,7 @@ function G.PlanMulti(plan)
     m.no = "None of these goals can be planned right now."
     return m
   end
-  local level, skillPlan = levelPlan(plan, top)
+  local level, skillPlan = levelPlan(plan, top, true)
   if level.to < top then
     m.no = ("No recorded recipe gives skill points past %d yet."):format(level.to)
     return m
@@ -2156,7 +2269,83 @@ function G.PlanMulti(plan)
   end
   for _, note in ipairs(repNotes or {}) do costs.notes[#costs.notes + 1] = note end
   m.tail, m.mats, m.summary, m.costs, m.planned = steps, (#mats > 0 and mats or nil), summary, costs, true
+  settle(m, level)
   return m
+end
+
+-- Turns a profession over to another of the three choices for what's made. Between "vendor"
+-- and "disenchant" (one route) nothing is worked out: every level's sell steps are swapped in
+-- place (G.SetMode) and every worked-out goal is brought round, so the route, the materials and
+-- all progress stay. To or from "keep" the other route's levels come in (plan.sides: each
+-- route's levels and skill plans, kept side by side), and the goals are marked to be put
+-- together again from them. Returns true when the picked goal can be shown without working
+-- out a skill plan.
+function G.Switch(plan, mode)
+  if type(plan) ~= "table" or plan.gathering or plan.fixed or type(plan.levels) ~= "table" then return false end
+  local from, to = P.RouteOf(plan.mode or mode), P.RouteOf(mode)
+  plan.sides = type(plan.sides) == "table" and plan.sides or {}
+  plan.sides[from] = plan.sides[from] or { levels = plan.levels, plans = plan.plans or {} }
+  if from ~= to then
+    local side = plan.sides[to] or { levels = {}, plans = {} }
+    plan.sides[to] = side
+    plan.levels, plan.plans = side.levels, side.plans
+  end
+  for _, entry in pairs(plan.levels) do
+    if type(entry) == "table" and entry.mode ~= nil and entry.mode ~= mode then G.SetMode(entry, mode) end
+  end
+  plan.mode = mode
+  if from == to then
+    for _, t in ipairs(plan.targets or {}) do
+      if t.planned and t.level then settle(t, plan.levels[t.level]) end
+    end
+    local m = plan.multi
+    if type(m) == "table" and m.planned and m.level then settle(m, plan.levels[m.level]) end
+    return true
+  end
+  local ready = false
+  for _, t in ipairs(plan.targets or {}) do
+    if t.planned and t.level then t.planned, t.tail, t.mats = nil, nil, nil end
+    if t.id == plan.selected and t.level and plan.levels[t.level]
+      and (t.kind == "skill" or plan.plans[t.level]) then ready = true end
+  end
+  if plan.multi then
+    plan.multi = G.NewMulti(plan, plan.multi.ids)
+    plan.picked = plan.multi.ids
+    ready = false
+  end
+  return ready
+end
+
+-- What a worked-out goal nets with each of the three choices, to compare: t.compare[mode], the
+-- gold laid out less what comes back that way. The goal's own route gives its figures at once
+-- (settle); this works the other route out too, once, and keeps it (plan.sides), so that
+-- switching to it afterwards shows it without working anything out.
+function G.Compare(plan, id)
+  if id == "multi" or plan.gathering then return nil end
+  local t
+  for _, target in ipairs(plan.targets or {}) do
+    if target.id == id then t = target end
+  end
+  if not t or not t.planned or not t.level or type(t.costs) ~= "table" then return nil end
+  local level = plan.levels[t.level]
+  if type(level) ~= "table" or level.route == nil then return nil end
+  settle(t, level)
+  local other = level.route == "keep" and "sell" or "keep"
+  plan.sides = type(plan.sides) == "table" and plan.sides or {}
+  plan.sides[level.route] = plan.sides[level.route] or { levels = plan.levels, plans = plan.plans }
+  local side = plan.sides[other] or { levels = {}, plans = {} }
+  plan.sides[other] = side
+  local entry, skillPlan = side.levels[t.level], side.plans[t.level]
+  if not (entry and skillPlan) then
+    entry, skillPlan = levelEntry(plan, t.level, other == "keep" and "keep" or "vendor")
+    if entry then side.levels[t.level], side.plans[t.level] = entry, skillPlan end
+  end
+  if entry and entry.to >= t.level then
+    -- Everything but the leveling (the goal's own pattern and materials) is taken as the same.
+    compareInto(t.compare, entry, t.costs.total - (level.cost or 0) + (entry.cost or 0))
+  end
+  t.compared = true
+  return t.compare
 end
 
 function G.PlanGoal(plan, id)
@@ -2168,7 +2357,7 @@ function G.PlanGoal(plan, id)
   if not t then return nil end
   if t.no or t.planned or not t.level then return t end
   local key, profession, skill = plan.key, plan.profession, plan.skill
-  local level, skillPlan = levelPlan(plan, t.level)
+  local level, skillPlan = levelPlan(plan, t.level, t.kind ~= "skill")
   if level.to < t.level then
     -- The recipes ran out before this skill.
     t.no = ("No recorded recipe gives skill points past %d yet."):format(level.to)
@@ -2247,5 +2436,6 @@ function G.PlanGoal(plan, id)
     t.tail, t.mats, t.summary, t.costs = steps, (#mats > 0 and mats or nil), summary, costs
   end
   t.planned = true
+  settle(t, level)
   return t
 end
