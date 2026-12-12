@@ -116,7 +116,7 @@ local function rankStep(profession, rank)
   local fee = (rank.fee or 0) > 0 and (", " .. Money(rank.fee)) or ""
   local unsure = rank.who and rank.fee and not rank.sure and ". Whether this trainer teaches it isn't in the data yet" or ""
   local step = { k = "rank", profession = profession, cap = rank.cap, cost = (rank.fee or 0) > 0 and rank.fee or nil,
-    teach = rank.spell,
+    teach = rank.spell, prof = rank.spell and profession or nil,
     title = rank.cap == 0 and ("Learn %s"):format(profession) or ("Train %s %s"):format(rank.name, profession),
     sub = rank.cap == 0 and (rank.fee and ("At %s%s. You haven't learned it yet%s"):format(at, fee, unsure)
         or ("At %s. You haven't learned it yet; what it costs isn't counted"):format(at))
@@ -172,7 +172,9 @@ local function delivery(plan, key, market)
     end
     local function learnStep(l, icon)
       local step = { k = "learn", title = "Learn " .. l.name, icon = icon, spell = l.spell,
-        teach = l.how == "trainer" and l.spell or nil,
+        teach = l.how == "trainer" and l.spell or nil, prof = l.how == "trainer" and plan.profession or nil,
+        -- A pattern bought from a vendor: the nearest seller from where you are, live (Plan.lua).
+        pattern = l.how == "vendor" and l.item or nil,
         cost = (not l.unknownCost and (l.cost or 0) > 0) and l.cost or nil }
       if l.how == "ah" then
         step.sub = "Buy the pattern at the auction house (it's on your shopping list), about " .. Money(l.cost)
@@ -575,7 +577,8 @@ local function recipeSource(ctx, spell, name, ref)
     end
     -- The trainers known to teach it (built in), else any of the profession's.
     local teachers = P.Teachers(key, spell)
-    locate(src, #teachers > 0 and teachers or P.ProfessionTrainers(key, profession) or known.t or {}, names)
+    local any = #teachers == 0 and P.TrainersFor(key, profession, spell) or {}
+    locate(src, #teachers > 0 and teachers or (#any > 0 and any) or known.t or {}, names)
     src.who = src.who or (P.A(profession) .. " trainer")
     return done(src)
   end
@@ -803,14 +806,17 @@ end
 --   uses     { { item, name, n } }      owned crates and materials used
 --   makes    { { spell, name, item, n, from } }
 --   gold, warnings, inventory (what's left afterwards)
-function G.PlanFavor(key, need, inventory, market, cache)
+--   costs    what each crate came to, in the order they were picked (cheapest first)
+-- `bought` (crate item -> how many) are crates something else already buys at the auction house,
+-- so no more are counted on than were listed.
+function G.PlanFavor(key, need, inventory, market, cache, bought)
   local level = P.Info(key).level or 0
   local have = P.Currency(key, FAVOR)
   local sim = favorSimulation(key, inventory, market, cache)
   local left = max(0, need - have)
   local wanted = math.ceil(left / PER_CRATE)
   local inv = copy(sim.inv)
-  local boughtCrates, picked, allOps, warnings = {}, {}, {}, {}
+  local boughtCrates, picked, allOps, warnings = copy(bought or {}), {}, {}, {}
   for _ = 1, wanted do
     local best
     for _, crate in ipairs(CRATES) do
@@ -889,9 +895,11 @@ function G.PlanFavor(key, need, inventory, market, cache)
       end
     end
   end
+  local each = {}
+  for i, pick in ipairs(picked) do each[i] = pick.total end
   return { need = need, have = have, crateCount = #picked, short = max(0, left - #picked * PER_CRATE),
     crates = crates, buys = buyRows, uses = useRows, makes = makeRows, gold = gold, warnings = warnings,
-    inventory = inv, note = FAVOR_NOTE }
+    inventory = inv, note = FAVOR_NOTE, costs = each }
 end
 
 -- The vendor trips and the crafts of a Favor or reputation plan, as steps. (Auction house buys
@@ -947,6 +955,34 @@ local COMMERCE = { Horde = "Durotar Supply and Logistics", Alliance = "Azeroth C
 local REP_NOTE = "Craftsman's Writs: each order is said to count once a day (players' reports, not the game's "
   .. "data), and a writ may ask for more than one of its item. Read the writ before buying for it."
 
+-- Forged Delivery Receipts: the other way to commerce reputation (the user, 2026-12-06: "another way to
+-- earn the merchants favor reputation other than writs ... something to do with shady crates"). The
+-- Uncertified Scribe at each side's trade hub (beside whoever takes crates) sells one for Merchant's
+-- Favor once you're Friendly; used on an empty Waylaid Crate it makes a Notarized Shipping Container,
+-- handed in where crates are for reputation, as often as you like. The items and the +50 are the game's
+-- own data (the receipt's spell: "Slap a forged delivery receipt onto an empty Waylaid Crate ... for
+-- +50 reputation"); the 15 Favor, Friendly, "any crate" and "no daily limit" are guides' (a vendor
+-- you've opened that sells it gives the real price).
+local RECEIPT = { item = 262902, container = 262917, favor = 15, rep = 50, from = "Friendly" }
+G.RECEIPT = RECEIPT
+local RECEIPT_NOTE = "Forged Delivery Receipts: sold by the Uncertified Scribe where crates are handed in, once "
+  .. "you're Friendly; one on any empty Waylaid Crate makes a container worth 50 reputation, with no daily limit. "
+  .. "The price and the limit come from guides, not the game's data. Put them on empty crates, not ones you've filled."
+
+-- What a receipt costs in Merchant's Favor: what a vendor you've opened asks, else the guides' 15.
+local function receiptFavor()
+  for _, v in pairs(list(ns.db and ns.db.account and ns.db.account.vendors)) do
+    for _, it in ipairs(list(type(v) == "table" and v.items)) do
+      if type(it) == "table" and it.id == RECEIPT.item then
+        for _, c in ipairs(list(it.costs)) do
+          if c.currency == FAVOR and (c.n or 0) > 0 then return c.n, true end
+        end
+      end
+    end
+  end
+  return RECEIPT.favor, false
+end
+
 -- The faction and standing a pattern's vendor asks for, or nil. ("Requires Honored with this
 -- faction." on a Merchant's Favor vendor means the side's commerce faction.)
 local function repNeeded(key, src)
@@ -972,65 +1008,170 @@ local function higher(a, b)
   return STANDING_START[a] >= STANDING_START[b] and a or b
 end
 
--- The cheapest Craftsman's Writs to reach a standing with a faction: for each, the writ (owned,
--- or bought) and the item it asks for (owned, bought or made), least gold per reputation first,
--- each order once. Returns:
+-- The cheapest way to a standing with a faction, a piece of reputation at a time: a Craftsman's
+-- Writ (the writ owned or bought; the item it asks for owned, bought or made; each order once), or,
+-- from Friendly, a Forged Delivery Receipt on an empty crate (the cheapest crate, and the Favor the
+-- receipt costs: what you hold beyond `favorWanted`, else what earning it costs), whichever is the
+-- least gold for its reputation. Returns:
 --   faction, standing, need (reputation where the standing starts), have (nil when it isn't
---   recorded), left, short (still missing after these writs)
+--   recorded), left, short (still missing after all of it)
 --   writs    { { quest, writ, title, items, rep, npc, upTo (reputation after it), map, x, y, who } }
+--   receipts (how many), receiptFavor (each), favor (Merchant's Favor they cost in all), receiptRep
+--   (each), receiptUpTo (reputation after them), receiptGold (the crates), favorGold (about what
+--   earning their Favor costs)
 --   buys, uses, makes, gold, warnings, inventory   as G.PlanFavor
-function G.PlanRep(key, faction, standing, inventory, market, cache)
+function G.PlanRep(key, faction, standing, inventory, market, cache, favorWanted)
   local need = STANDING_START[standing]
   local have = P.Reputation(key, faction)
   local out = { faction = faction, standing = standing, need = need, have = have, left = 0, short = 0, writs = {},
-    buys = {}, uses = {}, makes = {}, gold = 0, warnings = {}, inventory = inventory, note = REP_NOTE }
+    receipts = 0, favor = 0, buys = {}, uses = {}, makes = {}, gold = 0, warnings = {}, inventory = inventory, note = REP_NOTE }
   if have == nil then return out end
   local left = max(0, need - have)
   out.left, out.short = left, left
   local all = left > 0 and P.Writs(key) or nil
   if not all then return out end
   local sim = favorSimulation(key, inventory, market, cache)
-  local inv = copy(sim.inv)
+  local start = copy(sim.inv)
   -- Only writs you hold or that have a price can be delivered.
   local writs = {}
   for _, w in ipairs(all) do
-    if (w.rep or 0) > 0 and ((inv[w.writ] or 0) >= 1 or market.buy(w.writ)) then writs[#writs + 1] = w end
+    if (w.rep or 0) > 0 and ((start[w.writ] or 0) >= 1 or market.buy(w.writ)) then writs[#writs + 1] = w end
   end
-  local picked, allOps, used, gained = {}, {}, {}, 0
-  while gained < left do
-    local best
-    for _, w in ipairs(writs) do
-      if not used[w.quest] then
-        local trial, ops = copy(inv), {}
-        local g = sim:acquire(w.writ, 1, trial, ops)
-        for _, it in ipairs(w.items) do
-          local more = g and sim:acquire(it[1], it[2], trial, ops)
-          g = more and (g + more) or nil
-        end
-        if g and (not best or g / w.rep < best.per - 1e-9) then
-          best = { per = g / w.rep, inv = trial, ops = ops, writ = w }
+
+  -- What a receipt's Favor costs. Favor you hold beyond what the patterns take pays for the first
+  -- ones; past that it's earned with crates, each dearer than the last: the crates the k-th receipt
+  -- adds to the ones before, from the cheapest crates there are (worked out once, for as many
+  -- receipts as the whole gap would take). nil when there are no more crates to earn it with.
+  favorWanted = favorWanted or 0
+  local each = receiptFavor()
+  local held = P.Currency(key, FAVOR)
+  local curve
+  local function cratesFor(n)
+    return math.ceil(max(0, favorWanted + n * each - held) / PER_CRATE)
+  end
+  local function favorCost(k)
+    local from, to = cratesFor(k - 1), cratesFor(k)
+    if to == 0 then return 0 end
+    if not curve then
+      local most = math.ceil(left / RECEIPT.rep)
+      curve = G.PlanFavor(key, favorWanted + most * each, copy(start), market, cache).costs
+    end
+    if to > #curve then return nil end
+    local g = 0
+    for i = from + 1, to do g = g + curve[i] end
+    return g
+  end
+
+  -- One pass: a piece of reputation at a time, whichever costs least for what it gives, with no
+  -- more than `cap` receipts.
+  local function attempt(cap)
+    local inv = copy(start)
+    local boughtCrates, picked, allOps, used = {}, {}, {}, {}
+    local gained, receipts, crateGold, favorGold = 0, 0, 0, 0
+    -- The cheapest empty crate to put a receipt on: one you hold, else the cheapest listed.
+    local function emptyCrate()
+      local best
+      for _, crate in ipairs(CRATES) do
+        local item = crate[1]
+        local listed = P.Listed(item)
+        if (inv[item] or 0) >= 1 or listed == nil or (boughtCrates[item] or 0) < listed then
+          local trial, ops = copy(inv), {}
+          local g = sim:acquire(item, 1, trial, ops)
+          if g and (not best or g < best.gold - 1e-9) then best = { gold = g, inv = trial, ops = ops, item = item } end
         end
       end
-      P.Yield()
+      return best
     end
-    if not best then break end
-    inv = best.inv
-    used[best.writ.quest] = true
-    for _, op in ipairs(best.ops) do allOps[#allOps + 1] = op end
-    gained = gained + best.writ.rep
-    local w = copy(best.writ)
-    w.upTo = min(need, have + gained)
+    -- The best writ's gold per reputation the last time they were all looked at. Writs only get
+    -- dearer as materials are used up, so a receipt that beats it needs no second look at them.
+    local writFloor
+    while gained < left do
+      local receipt
+      if receipts < cap and have + gained >= STANDING_START[RECEIPT.from] then
+        local fg = favorCost(receipts + 1)
+        local crate = fg and emptyCrate()
+        if crate then receipt = { per = (crate.gold + fg) / RECEIPT.rep, crate = crate, favorGold = fg } end
+      end
+      local best
+      if not (receipt and writFloor and receipt.per <= writFloor) then
+        for _, w in ipairs(writs) do
+          if not used[w.quest] then
+            local trial, ops = copy(inv), {}
+            local g = sim:acquire(w.writ, 1, trial, ops)
+            for _, it in ipairs(w.items) do
+              local more = g and sim:acquire(it[1], it[2], trial, ops)
+              g = more and (g + more) or nil
+            end
+            if g and (not best or g / w.rep < best.per - 1e-9) then
+              best = { per = g / w.rep, inv = trial, ops = ops, writ = w }
+            end
+          end
+          P.Yield()
+        end
+        writFloor = best and best.per or math.huge
+      end
+      if receipt and (not best or receipt.per < best.per - 1e-9) then
+        inv = receipt.crate.inv
+        for _, op in ipairs(receipt.crate.ops) do
+          if op[1] == "buy" and op[2] == receipt.crate.item then
+            boughtCrates[receipt.crate.item] = (boughtCrates[receipt.crate.item] or 0) + 1
+          end
+          allOps[#allOps + 1] = op
+        end
+        receipts, gained = receipts + 1, gained + RECEIPT.rep
+        crateGold, favorGold = crateGold + receipt.crate.gold, favorGold + receipt.favorGold
+        P.Yield()
+      elseif best then
+        inv = best.inv
+        used[best.writ.quest] = true
+        for _, op in ipairs(best.ops) do allOps[#allOps + 1] = op end
+        gained = gained + best.writ.rep
+        picked[#picked + 1] = best.writ
+      else
+        break
+      end
+    end
+    return { inv = inv, bought = boughtCrates, picked = picked, ops = allOps, gained = gained,
+      receipts = receipts, crateGold = crateGold, favorGold = favorGold }
+  end
+
+  -- The receipts' Favor has to be earned for real, beside the patterns' and after the empty crates
+  -- the receipts themselves take. When the crates don't stretch that far, fewer receipts.
+  local got, earn
+  local cap = math.huge
+  for try = 1, 6 do
+    got, earn = attempt(cap), nil
+    local favor = favorWanted + got.receipts * each
+    if got.receipts == 0 or favor <= held then break end
+    earn = G.PlanFavor(key, favor, copy(got.inv), market, cache, got.bought)
+    if earn.short <= 0 then break end
+    cap = try < 5 and max(0, got.receipts - math.ceil(earn.short / each)) or 0
+  end
+
+  local picked, at = {}, have
+  for _, writ in ipairs(got.picked) do
+    local w = copy(writ)
     -- Where it's handed in: the nearest place the other addon has for who takes it.
     local here, spot = P.Here(), nil
     for _, place in ipairs(w.npc and P.NpcPlaces(w.npc) or {}) do
       if not spot or P.Better(place, 0, spot, 0, here) then spot = place end
     end
     if spot then w.map, w.x, w.y, w.who = spot.map, spot.x, spot.y, spot.name end
+    -- The writs are delivered first (they may be what gets you to Friendly), then the receipts.
+    at = at + w.rep
+    w.upTo = min(need, at)
     picked[#picked + 1] = w
   end
-  sim.inv = inv
-  out.writs, out.short, out.inventory = picked, max(0, left - gained), inv
-  out.buys, out.uses, out.makes, out.gold = opRows(sim, allOps, market, out.warnings)
+  sim.inv = got.inv
+  out.writs, out.short, out.inventory = picked, max(0, left - got.gained), got.inv
+  out.buys, out.uses, out.makes, out.gold = opRows(sim, got.ops, market, out.warnings)
+  if got.receipts > 0 then
+    out.receipts, out.receiptFavor, out.favor, out.receiptRep = got.receipts, each, got.receipts * each, RECEIPT.rep
+    out.receiptUpTo, out.receiptGold, out.favorGold = min(need, have + got.gained), got.crateGold, got.favorGold
+    -- The Favor plan for the patterns' and the receipts' Favor together, from what's left here.
+    out.earn = earn
+    out.note = out.note .. " " .. RECEIPT_NOTE
+  end
   return out
 end
 
@@ -1045,18 +1186,65 @@ local function repSteps(rep, key, first)
       title = "Deliver " .. table.concat(wants, ", "),
       sub = ("%s, +%d reputation"):format(w.title, w.rep) }, place(w))
   end
-  if rep.have == nil then
-    steps[#steps + 1] = { k = "rep", faction = rep.faction, n = rep.need,
-      title = ("Reach %s with %s"):format(rep.standing, rep.faction),
-      sub = "Your standing with them isn't recorded yet" }
-  elseif rep.short > 0 then
-    steps[#steps + 1] = { k = "rep", faction = rep.faction, n = rep.need,
-      title = ("Reach %s with %s"):format(rep.standing, rep.faction),
-      sub = (#rep.writs > 0 and "%d more reputation after these writs. More orders count tomorrow"
-        or "%d more reputation, from Craftsman's Writs. None you hold or with an auction price was found")
-        :format(rep.short) }
+  if (rep.receipts or 0) == 0 then
+    for _, st in ipairs(G.RepRest(rep)) do steps[#steps + 1] = st end
   end
   return steps
+end
+
+-- The step for reputation the plan doesn't get: nothing when it gets all of it.
+function G.RepRest(rep)
+  local sub
+  if rep.have == nil then
+    sub = "Your standing with them isn't recorded yet"
+  elseif rep.short > 0 then
+    local some = #rep.writs > 0 or (rep.receipts or 0) > 0
+    if (rep.receipts or 0) == 0 and rep.have + (rep.left - rep.short) < STANDING_START[RECEIPT.from] then
+      sub = (#rep.writs > 0 and "%d more reputation after these writs. More orders count tomorrow"
+        or "%d more reputation, from Craftsman's Writs. None you hold or with an auction price was found")
+    elseif some then
+      sub = "%d more reputation after these. More writ orders count tomorrow, and receipts on empty crates count any time"
+    else
+      sub = "%d more reputation, from Craftsman's Writs or receipts on empty crates. Nothing for either has a price"
+    end
+    sub = sub:format(rep.short)
+  else
+    return {}
+  end
+  return { { k = "rep", faction = rep.faction, n = rep.need,
+    title = ("Reach %s with %s"):format(rep.standing, rep.faction), sub = sub } }
+end
+
+-- What comes after the Favor is earned: the receipts (bought with it, put on empty crates, handed
+-- in where crates are), and when all of it doesn't get the whole way, a step for the rest.
+local function repTail(rep)
+  local steps = {}
+  local n = rep.receipts or 0
+  if n == 0 then return steps end
+  -- (Either is also done once the reputation is there: you may buy and hand in a few at a time.)
+  steps[#steps + 1] = { k = "collect", item = RECEIPT.item, icon = RECEIPT.item, n = n, near = "crates",
+    faction = rep.faction, rep = rep.receiptUpTo,
+    title = ("Buy %d Forged Delivery Receipt%s"):format(n, plural(n)),
+    sub = ("From the Uncertified Scribe where crates are handed in, %d Merchant's Favor each%s"):format(
+      rep.receiptFavor, n > 1 and (" (%d in all)"):format(rep.favor) or "") }
+  steps[#steps + 1] = { k = "writ", icon = RECEIPT.container, faction = rep.faction, n = rep.receiptUpTo, near = "crates",
+    title = n > 1 and ("Put a receipt on %d empty crates and hand them in"):format(n)
+      or "Put the receipt on an empty crate and hand it in",
+    sub = n > 1 and ("Each becomes a Notarized Shipping Container, +%d reputation (%d in all)"):format(rep.receiptRep, n * rep.receiptRep)
+      or ("It becomes a Notarized Shipping Container, +%d reputation"):format(rep.receiptRep) }
+  for _, st in ipairs(G.RepRest(rep)) do steps[#steps + 1] = st end
+  return steps
+end
+
+-- What a reputation plan's gold went on, for the cost's breakdown; nil when it cost nothing.
+local function repPart(rep)
+  local parts = {}
+  if #rep.writs > 0 then parts[#parts + 1] = ("%d writ%s"):format(#rep.writs, plural(#rep.writs)) end
+  if (rep.receipts or 0) > 0 then
+    parts[#parts + 1] = ("%d empty crate%s for receipts"):format(rep.receipts, plural(rep.receipts))
+  end
+  if #parts == 0 then return nil end
+  return { ("%s toward %s with %s"):format(table.concat(parts, " and "), rep.standing, rep.faction), floor(rep.gold + 0.5) }
 end
 
 -- What a reputation plan adds to a goal's summary line and its notes.
@@ -1064,15 +1252,26 @@ local function repWords(rep)
   local words
   if rep.have == nil then
     words = (" Also needs %s with %s."):format(rep.standing, rep.faction)
-  elseif #rep.writs > 0 then
-    words = (" That includes about %s for %d writ%s toward %s with %s (%d reputation to go)."):format(
-      Money(rep.gold), #rep.writs, plural(#rep.writs), rep.standing, rep.faction, rep.left)
+  elseif #rep.writs > 0 or (rep.receipts or 0) > 0 then
+    local parts = {}
+    if #rep.writs > 0 then parts[#parts + 1] = ("%d writ%s"):format(#rep.writs, plural(#rep.writs)) end
+    if (rep.receipts or 0) > 0 then
+      parts[#parts + 1] = ("%d receipt%s on empty crates (%d Merchant's Favor)"):format(rep.receipts, plural(rep.receipts), rep.favor)
+    end
+    words = (" That includes about %s for %s toward %s with %s (%d reputation to go)."):format(
+      Money(rep.gold), table.concat(parts, " and "), rep.standing, rep.faction, rep.left)
   else
     words = (" Also needs %s with %s (%d reputation to go)."):format(rep.standing, rep.faction, rep.left)
   end
   local notes = {}
   if rep.have ~= nil and rep.short > 0 then
-    notes[#notes + 1] = ("%d reputation with %s is still missing after the writs found."):format(rep.short, rep.faction)
+    notes[#notes + 1] = ((rep.receipts or 0) > 0 and "%d reputation with %s is still missing after the writs and crates found."
+      or "%d reputation with %s is still missing after the writs found."):format(rep.short, rep.faction)
+  end
+  if (rep.receipts or 0) > 0 then
+    notes[#notes + 1] = ("Receipts are the dear way to reputation: each comes to about %s for %d (an empty crate, and "
+      .. "crates filled for its %d Merchant's Favor). Craftsman's Writ orders count again tomorrow and may cost less.")
+      :format(Money((rep.receiptGold + rep.favorGold) / rep.receipts), rep.receiptRep, rep.receiptFavor)
   end
   for _, w in ipairs(rep.warnings) do notes[#notes + 1] = w end
   notes[#notes + 1] = rep.note
@@ -1189,6 +1388,30 @@ local function score(stats, class)
   return total
 end
 
+-- A set of stats (statsOf's names) under the game's own names, as other addons read them.
+local function gameStats(stats)
+  local out = {}
+  for k, v in pairs(stats) do
+    out[k == "ARMOR" and "RESISTANCE0_NAME" or ("ITEM_MOD_" .. k .. "_SHORT")] = v
+  end
+  return out
+end
+
+-- An addon that weighs gear from the character's own numbers is asked before the rough table above:
+-- Huntsman, for the hunter logged in (the user, 2026-12-06, said yes to ranking a hunter's upgrades its
+-- way: it counts damage only, by what a point of each stat gives on the character sheet). Returns the
+-- gain and whether it calls that an upgrade, or nothing when it isn't there or doesn't judge this
+-- character. Only the character logged in: its weights are that character's.
+local function askJudge(who, class, new, old)
+  if class ~= "HUNTER" or not (ns.PlayerKey and who == ns.PlayerKey()) then return nil end
+  local api = _G.HuntsmanAPI
+  if type(api) ~= "table" or type(api.Compare) ~= "function" then return nil end
+  local ok, gain, up, pct = pcall(api.Compare, gameStats(new), gameStats(old))
+  if ok and type(gain) == "number" then
+    return gain, up and true or false, "Huntsman", type(pct) == "number" and pct or nil
+  end
+end
+
 local function diffText(new, old)
   local keys, seen = {}, {}
   for _, t in ipairs({ new, old }) do
@@ -1216,7 +1439,7 @@ local function diffText(new, old)
 end
 
 -- For each character the crafter can make gear for (itself, and your others on the same ruleset
--- and faction): { { who, items = { { id, gain, diff, soon } } } }, the crafter first.
+-- and faction): { { who, items = { { id, gain, diff, soon, judge, pct } } } }, the crafter first.
 -- entries are the recipe goals: { id, item }.
 local function findUpgrades(crafter, entries)
   local wearers = {}
@@ -1251,15 +1474,25 @@ local function findUpgrades(crafter, entries)
       if ok then
         local new, old = statsOf(item), {}
         local oldSlot = worn[slot] or worn[tostring(slot)]
+        local wearing = type(oldSlot) == "table" and oldSlot.id and true or false
         if type(oldSlot) == "table" and oldSlot.id then
           old = statsOf(P.Item(oldSlot.id))
           -- The enchant stays on the old piece, so it counts for what's worn and not for the new one.
           for k, v in pairs(enchantStats(oldSlot.enchant)) do old[k] = (old[k] or 0) + v end
         end
-        local gain = score(new, class) - score(old, class)
-        if gain > 0.5 then
+        local gain, up, judge, pct = askJudge(who, class, new, old)
+        if gain == nil then
+          local base = score(old, class)
+          gain = score(new, class) - base
+          up = gain > 0.5
+          -- How much better than what's worn, as a share of its worth (a piece worth under 10 counts as 10).
+          pct = gain / math.max(base, 10)
+        end
+        if up then
           found[#found + 1] = { id = e.id, gain = floor(gain * 10 + 0.5) / 10, diff = diffText(new, old),
-            soon = req > level and req or nil, loc = item.loc }
+            soon = req > level and req or nil, loc = item.loc, judge = judge,
+            -- In whole percent; none with nothing worn there to compare with.
+            pct = (wearing and pct) and floor(pct * 100 + 0.5) or nil }
         end
       end
     end
@@ -1651,23 +1884,28 @@ function G.Catalog(key, profession)
     groups[#groups + 1] = g
   end
 
-  -- Upgrades within reach: gear this profession can make, now or soon, that beats what one of
-  -- your characters (on a ruleset and faction it can trade with) wears. Listed right after the
-  -- checkpoints, one heading per character, best first.
+  -- Craftable upgrades: gear this profession can make at the skill it has now that beats what one
+  -- of your characters (on a ruleset and faction it can trade with) wears, now or within a few
+  -- levels. Listed right after the checkpoints, one heading per character, best first. A recipe
+  -- above the profession's skill isn't listed (the user, 2026-12-06: "remove the upgrades that i
+  -- dont have the LW skill for"); one not learned yet that the skill is enough for still is.
   local reachable = {}
   for _, t in ipairs(targets) do
-    if t.kind ~= "skill" and not t.no and not t.made then reachable[#reachable + 1] = { id = t.id, item = t.icon } end
+    if t.kind ~= "skill" and not t.no and not t.made and not (t.skill and t.skill > skill) then
+      reachable[#reachable + 1] = { id = t.id, item = t.icon }
+    end
   end
   local sections, listed, count = {}, {}, 0
   for _, found in ipairs(findUpgrades(key, reachable)) do
     local who = found.who
     local whoInfo = P.Info(who)
-    local perSlot, upIds = {}, {}
+    local perSlot, upIds, upPct = {}, {}, {}
     for _, f in ipairs(found.items) do
       local slot = f.loc or "?"
       if (perSlot[slot] or 0) < 3 then -- the best three for each slot
         perSlot[slot] = (perSlot[slot] or 0) + 1
         upIds[#upIds + 1] = f.id
+        upPct[#upPct + 1] = f.pct or false
         if not listed[f.id] then
           listed[f.id] = true
           count = count + 1
@@ -1676,19 +1914,26 @@ function G.Catalog(key, profession)
         local line = ("Upgrade for %s: %s"):format((who:gsub("%-", " ")), f.diff)
         if f.soon then line = line .. (" (wearable at level %d)"):format(f.soon) end
         local tip = { line }
+        -- Who weighed it, when that wasn't the rough table.
+        if f.judge then
+          tip[#tip + 1] = ("Weighed by %s from your own numbers: worth about %s Agility more than what you wear."):format(
+            f.judge, ("%g"):format(f.gain))
+        end
         for _, old in ipairs(t.tip) do tip[#tip + 1] = old end
         t.tip = tip
       end
     end
     sections[#sections + 1] = { label = ("%s (%s %s)"):format((who:gsub("%-", " ")),
-      tostring(whoInfo.class or "?"), tostring(whoInfo.level or "?")), ids = upIds }
+      tostring(whoInfo.class or "?"), tostring(whoInfo.level or "?")), ids = upIds,
+      -- For each id, how many percent better than what that character wears (false: nothing worn).
+      pct = upPct }
   end
   if count > 0 then
     local all = {}
     for _, section in ipairs(sections) do
       for _, id in ipairs(section.ids) do all[#all + 1] = id end
     end
-    table.insert(groups, 2, { label = ("Upgrades within reach (%d)"):format(count), kind = "upgrade",
+    table.insert(groups, 2, { label = ("Craftable upgrades (%d)"):format(count), kind = "upgrade",
       sections = sections, ids = all, note = UPGRADE_NOTE })
   end
 
@@ -1882,7 +2127,7 @@ local function tail(plan, skillPlan, e, first, carry, count)
   if learning then
     local how = src.how
     local step = { k = "learn", spell = e.spell, icon = e.item, title = "Learn " .. e.name }
-    if how == "trainer" then step.teach = e.spell end
+    if how == "trainer" then step.teach, step.prof = e.spell, plan.profession end
     if how == "trainer" and src.confirmed then
       step.sub = tostring(src.who) .. inZone(src.zone) .. ", " .. Money(src.gold)
       gold = gold + src.gold
@@ -1895,28 +2140,34 @@ local function tail(plan, skillPlan, e, first, carry, count)
       others = list(src.others)
       put(step, place(src))
       -- A vendor that asks for a standing: the cheapest writs to earn the reputation come first.
+      local wanted = 0
+      for _, o in ipairs(others) do
+        if o.currency == FAVOR then wanted = wanted + (o.n or 0) end
+      end
       local faction, standing = repNeeded(key, src)
       if faction and not carry then
-        rep = G.PlanRep(key, faction, standing, copy(inventory), market, plan.cache)
+        rep = G.PlanRep(key, faction, standing, copy(inventory), market, plan.cache, wanted)
         if rep.have ~= nil and rep.left <= 0 then
           rep = nil
         else
           for _, s in ipairs(repSteps(rep, key, first)) do steps[#steps + 1] = s end
           gold = gold + rep.gold
           inventory = rep.inventory
+          -- Receipts are bought with Favor too: it's earned with the pattern's.
+          wanted = wanted + (rep.favor or 0)
         end
       end
       -- A pattern paid for in Merchant's Favor: the cheapest crates to earn what's missing come
       -- next, from what's left after the skill plan.
-      local wanted = 0
-      for _, o in ipairs(others) do
-        if o.currency == FAVOR then wanted = wanted + (o.n or 0) end
-      end
       if not carry and wanted > P.Currency(key, FAVOR) then
-        earn = G.PlanFavor(key, wanted, copy(inventory), market, plan.cache)
+        earn = rep and rep.earn or G.PlanFavor(key, wanted, copy(inventory), market, plan.cache)
         for _, s in ipairs(favorSteps(earn, key, first and not rep)) do steps[#steps + 1] = s end
         gold = gold + earn.gold
         inventory = earn.inventory
+      end
+      -- Then the receipts that Favor buys, and whatever reputation is still to find.
+      if rep then
+        for _, s in ipairs(repTail(rep)) do steps[#steps + 1] = s end
       end
     elseif how == "ah" then
       step.sub = "Buy the pattern at the auction house (it's on your shopping list), about " .. Money(src.gold)
@@ -2152,7 +2403,7 @@ function G.PlanMulti(plan)
   end
   -- Reputation for all of them, earned once, before the Favor.
   if repFaction then
-    rep = G.PlanRep(key, repFaction, repStanding, copy(carry.inv), market, plan.cache)
+    rep = G.PlanRep(key, repFaction, repStanding, copy(carry.inv), market, plan.cache, wanted)
     if rep.have ~= nil and rep.left <= 0 then
       rep = nil
     else
@@ -2160,14 +2411,20 @@ function G.PlanMulti(plan)
       gold = gold + rep.gold
       carry.inv = rep.inventory
       addRows(rep)
+      -- Receipts are bought with Favor too: it's earned with the patterns'.
+      wanted = wanted + (rep.favor or 0)
     end
   end
   if wanted > P.Currency(key, FAVOR) then
-    earn = G.PlanFavor(key, wanted, copy(carry.inv), market, plan.cache)
+    earn = rep and rep.earn or G.PlanFavor(key, wanted, copy(carry.inv), market, plan.cache)
     for _, st in ipairs(favorSteps(earn, key, first and not rep)) do crateTrip[#crateTrip + 1] = st end
     gold = gold + earn.gold
     carry.inv = earn.inventory
     addRows(earn)
+  end
+  -- Then the receipts that Favor buys, and whatever reputation is still to find, on the same trip.
+  if rep then
+    for _, st in ipairs(repTail(rep)) do crateTrip[#crateTrip + 1] = st end
   end
 
   -- Each recipe in turn.
@@ -2236,18 +2493,16 @@ function G.PlanMulti(plan)
   if earn and earn.crateCount > 0 then
     costs.parts[#costs.parts + 1] = { ("%d crate%s for %d %s"):format(earn.crateCount, plural(earn.crateCount),
       earn.need, favorName), floor(earn.gold + 0.5) }
-    summary = summary .. (" That includes about %s for %d crate%s, to earn the %d %s these cost.")
-      :format(Money(earn.gold), earn.crateCount, plural(earn.crateCount), earn.need, favorName)
+    summary = summary .. (" That includes about %s for %d crate%s, to earn the %d %s these%s cost.")
+      :format(Money(earn.gold), earn.crateCount, plural(earn.crateCount), earn.need, favorName,
+        rep and (rep.favor or 0) > 0 and " and the receipts" or "")
   end
   local repNotes
   if rep then
     local words
     words, repNotes = repWords(rep)
     summary = summary .. words
-    if #rep.writs > 0 then
-      costs.parts[#costs.parts + 1] = { ("%d writ%s toward %s with %s"):format(#rep.writs, plural(#rep.writs),
-        rep.standing, rep.faction), floor(rep.gold + 0.5) }
-    end
+    costs.parts[#costs.parts + 1] = repPart(rep)
   end
   local rest = gold - (earn and earn.gold or 0) - (rep and rep.gold or 0)
   if rest > 0.5 then
@@ -2385,8 +2640,9 @@ function G.PlanGoal(plan, id)
         summary = summary .. (" Also %s %s (you have %d). No crates to earn it could be found or priced.")
           :format(tostring(o.n), o.name, have)
       elseif isFavor then
-        summary = summary .. (" That includes about %s for %d crate%s, to earn the %s %s it costs (you have %d).")
-          :format(Money(earn.gold), earn.crateCount, plural(earn.crateCount), tostring(o.n), o.name, have)
+        summary = summary .. (" That includes about %s for %d crate%s, to earn the %s %s it costs%s (you have %d).")
+          :format(Money(earn.gold), earn.crateCount, plural(earn.crateCount), tostring(o.n), o.name,
+            rep and (rep.favor or 0) > 0 and (" and the %d the receipts cost"):format(rep.favor) or "", have)
         if earn.short > 0 then
           summary = summary .. (" Crates for %d of that couldn't be found or priced."):format(earn.short)
         end
@@ -2403,10 +2659,7 @@ function G.PlanGoal(plan, id)
     end
     if unsure then summary = summary .. " Where to learn it isn't confirmed." end
     local learnGold = extraGold - (earn and earn.gold or 0) - (rep and rep.gold or 0)
-    if rep and #rep.writs > 0 then
-      costs.parts[#costs.parts + 1] = { ("%d writ%s toward %s with %s"):format(#rep.writs, plural(#rep.writs),
-        rep.standing, rep.faction), floor(rep.gold + 0.5) }
-    end
+    if rep then costs.parts[#costs.parts + 1] = repPart(rep) end
     if earn and earn.crateCount > 0 then
       costs.parts[#costs.parts + 1] = { ("%d crate%s for %d Merchant's Favor"):format(earn.crateCount,
         plural(earn.crateCount), earn.need), floor(earn.gold + 0.5) }

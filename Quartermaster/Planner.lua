@@ -328,6 +328,7 @@ function P.NearestSeller() return nil end
 -- Whether a vendor your faction can use sells an item (a pattern): true, false (vendors sell it,
 -- none of them to you), nil when there's nothing to ask (PlannerJobs.lua asks Questie).
 function P.Sold() return nil end
+function P.SellerSafe() return nil end
 
 -- Where an NPC that hasn't been recorded stands, from another addon's data: a list of
 -- { map, x, y, name }, or nil. (PlannerJobs.lua asks Questie when it's installed.)
@@ -348,6 +349,11 @@ function P.ZoneName() return nil end
 local teachSets = {}
 function P.Teaches(npc, spell)
   local d = ns.trainerData
+  -- A profession rank: who teaches it is built in for every trainer (Wowhead's rank pages), so this
+  -- is the whole answer (2026-12-11, the user, in Ironforge, sent to Stormwind for Journeyman
+  -- Enchanting: Lucan Cordell was the only trainer known to teach it).
+  local rt = d and d.rankTeachers and d.rankTeachers[spell]
+  if rt then return rt[tonumber(npc) or npc] == true end
   local n = d and d.npcs and d.npcs[tonumber(npc) or npc]
   if not n then return nil end
   local set = teachSets[n]
@@ -359,16 +365,96 @@ function P.Teaches(npc, spell)
   return set[spell] or false
 end
 
+-- A specialization trainer's title (Elemental, Tribal or Dragonscale Leatherworking, Gnomish or
+-- Goblin Engineering, Armorsmith, Weaponsmith and the master smiths): they teach only their
+-- specialization's few patterns, never a profession's ordinary recipes or ranks. (2026-12-06:
+-- Sarah Tanner, Searing Gorge's "Master Elemental Leatherworker", was named for Nightscape Pants.)
+P.SPECIALIST = { "elemental", "tribal", "dragonscale", "gnomish", "goblin", "armorsmith", "weaponsmith",
+  "swordsmith", "axesmith", "hammersmith" }
+function P.Specialist(title)
+  if type(title) ~= "string" then return false end
+  local t = title:lower()
+  for _, word in ipairs(P.SPECIALIST) do
+    if t:find(word, 1, true) then return true end
+  end
+  return false
+end
+
+-- Whether a character knows a recipe, from what's recorded: true, false, nil when it can't be told.
+local function knowsRecipe(k, profession, spell)
+  if P.Knows(k, spell) then return true end
+  local c = P.Char(k)
+  if not c then return nil end
+  if not (c.professions and c.professions.list and c.professions.list[profession]) then return false end
+  local known = c.knownRecipes and c.knownRecipes.list and c.knownRecipes.list[profession]
+  if type(known) ~= "table" or type(known.ids) ~= "table" then return nil end
+  for _, id in ipairs(known.ids) do
+    if id == spell then return true end
+  end
+  return false
+end
+
+-- What a trainer you've opened showed for a recipe: true when its recorded list has it; false when
+-- the list leaves it out and whoever opened it didn't know the recipe (a trainer's window hides
+-- what you already know, so a list recorded by a character who knew it proves nothing); nil when
+-- the trainer wasn't opened, showed nothing of the profession, or that can't be told. A record
+-- says who opened it (by); an older one may have been any of your characters that can use it.
+-- (2026-12-11: Stormwind's Apprentice Alchemist, whose list stops at skill 50, was named for a
+-- recipe his own window didn't list.)
+function P.Opened(key, npc, profession, spell)
+  local all = ns.db and ns.db.account and ns.db.account.trainers
+  local t = all and (all[npc] or all[tonumber(npc) or npc])
+  if type(t) ~= "table" or not spell then return nil end
+  local ref = P.RecipeDB(key, profession)[spell]
+  local name = ref and ref.n
+  if not name then return nil end
+  local any = false
+  for _, s in ipairs(list(t.services)) do
+    if s.skill == profession then
+      any = true
+      if s.name == name then return true end
+    end
+  end
+  if not any then return nil end
+  if t.by then
+    if knowsRecipe(t.by, profession, spell) == false then return false end
+    return nil
+  end
+  for k, c in pairs(ns.db.chars or {}) do
+    if type(c) == "table" and usable(t, info(k)) and knowsRecipe(k, profession, spell) ~= false then return nil end
+  end
+  return false
+end
+
+-- The trainers to send the character to for a spell: the ones known to teach it, else the
+-- profession's trainers (P.ProfessionTrainers) whose lists aren't known to leave it out: the
+-- built-in lists, and what a trainer you've opened showed.
+function P.TrainersFor(key, profession, spell)
+  local ids = spell and P.Teachers(key, spell) or {}
+  if #ids > 0 then return ids end
+  local out = {}
+  for _, id in ipairs(P.ProfessionTrainers(key, profession) or {}) do
+    if not (spell and (P.Teaches(id, spell) == false or P.Opened(key, id, profession, spell) == false)) then
+      out[#out + 1] = id
+    end
+  end
+  return out
+end
+
 -- The trainers known to teach a spell that the character's faction can use, as NPC IDs in order.
 local teacherLists = {}
+-- Forget the lists worked out (the built-in data never changes in game; for the tests).
+function P.ForgetTeachers() teacherLists = {} end
 function P.Teachers(key, spell)
   local d = ns.trainerData
   if not (d and d.npcs and spell) then return {} end
   local all = teacherLists[spell]
   if not all then
     all = {}
-    for npc in pairs(d.npcs) do
-      if P.Teaches(npc, spell) then all[#all + 1] = npc end
+    local rt = d.rankTeachers and d.rankTeachers[spell]
+    for npc in pairs(rt or d.npcs) do
+      -- Quest givers (Odd Child) teach through their quests, never as a trainer.
+      if P.Teaches(npc, spell) and not (d.quest and d.quest[npc]) then all[#all + 1] = npc end
     end
     table.sort(all)
     teacherLists[spell] = all
@@ -378,6 +464,30 @@ function P.Teachers(key, spell)
     if P.NpcUsable(key, npc) then out[#out + 1] = npc end
   end
   return out
+end
+
+-- The nearest trainer to learn a spell from, whether you've ever opened one or not (2026-12-11, the
+-- user, sent from Ironforge to Lucan Cordell in Stormwind for Runed Silver Rod and Journeyman
+-- Enchanting because Lucan was the one opened: "drop whatever that functionality is"). Candidates:
+-- the trainers the built-in lists say teach it ("sure"), the profession's other trainers no list
+-- rules out, and `extra` (ids, e.g. a trainer whose recorded list shows it). A sure one wins unless
+-- it's a trip away and another stands near. Returns the spot (as P.NearestOf) and whether it's sure.
+function P.NearestTeacher(key, profession, spell, extra)
+  local sure, other, seen = {}, {}, {}
+  local function add(into, id)
+    if id ~= nil and not seen[tostring(id)] then seen[tostring(id)] = true; into[#into + 1] = id end
+  end
+  for _, id in ipairs(spell and P.Teachers(key, spell) or {}) do add(sure, id) end
+  for _, id in ipairs(extra or {}) do add(sure, id) end
+  for _, id in ipairs(P.ProfessionTrainers(key, profession) or {}) do
+    if not (spell and (P.Teaches(id, spell) == false or P.Opened(key, id, profession, spell) == false)) then
+      add(other, id)
+    end
+  end
+  local best = P.NearestOf(key, sure)
+  local near = (not best or P.Far(best)) and P.NearestOf(key, other) or nil
+  if near and (not best or P.Far(near) == false) then return near, false end
+  return best, best ~= nil
 end
 
 -- A profession's rank, built in: { spell, fee (copper), at (the skill it can be trained at) }, or nil.
@@ -391,25 +501,43 @@ end
 -- The best of some NPCs to send the character to: the nearest from where they stand, else the
 -- one recorded most recently. A recorded NPC's own position is used; one never met is placed from
 -- another addon's data (P.NpcPlaces). Returns { npc, name, map, x, y, zone }, or nil.
+-- Zones too dangerous for the character: a zone whose quests start more than P.DANGER levels above
+-- the character's level (2026-12-11, the user, a level 20 mage sent to Booty Bay for Recipe: Nature
+-- Protection Potion: "im a level 20 mage and you expect me to go to booty bay"). Zone levels come
+-- from Questie's quests (PlannerJobs.lua, P.ZoneLevels); nil when they aren't known.
+P.DANGER = 5
+function P.ZoneLevels() return nil end
+function P.ZoneLevel() return nil end
+function P.TooHigh(key, spot)
+  local levels = spot and spot.area and P.ZoneLevel(spot.area)
+  local level = info(key).level
+  return type(levels) == "table" and type(level) == "number" and levels.low > level + P.DANGER or false
+end
+
+-- The nearest of some NPCs: where you opened them, else where Questie says they stand. A place in
+-- a zone too dangerous for your level is named only when there's nowhere else.
 function P.NearestOf(key, ids)
   local who, here = P.Info(key), P.Here()
   local best, bestSeen
-  for _, id in ipairs(ids or {}) do
-    local npc = P.Npc(id)
-    if npc.map and npc.x ~= nil then
-      if (not npc.ruleset or not who.ruleset or (npc.ruleset == who.ruleset and npc.faction == who.faction))
-        and better(npc, npc.savedAt, best, bestSeen, here) then
-        best = { npc = id, name = npc.name, map = npc.map, x = npc.x, y = npc.y, zone = npc.subzone or npc.zone }
-        bestSeen = npc.savedAt
-      end
-    else
-      for _, spot in ipairs(P.NpcPlaces(id) or {}) do
-        if better(spot, 0, best, bestSeen, here) then
-          best = { npc = id, name = spot.name, map = spot.map, x = spot.x, y = spot.y, zone = P.ZoneName(spot.map) }
-          bestSeen = 0
+  for pass = 1, 2 do
+    for _, id in ipairs(ids or {}) do
+      local npc = P.Npc(id)
+      if npc.map and npc.x ~= nil then
+        if (not npc.ruleset or not who.ruleset or (npc.ruleset == who.ruleset and npc.faction == who.faction))
+          and better(npc, npc.savedAt, best, bestSeen, here) then
+          best = { npc = id, name = npc.name, map = npc.map, x = npc.x, y = npc.y, zone = npc.subzone or npc.zone }
+          bestSeen = npc.savedAt
+        end
+      else
+        for _, spot in ipairs(P.NpcPlaces(id) or {}) do
+          if (pass == 2 or not P.TooHigh(key, spot)) and better(spot, 0, best, bestSeen, here) then
+            best = { npc = id, name = spot.name, map = spot.map, x = spot.x, y = spot.y, zone = P.ZoneName(spot.map) }
+            bestSeen = 0
+          end
         end
       end
     end
+    if best then return best end
   end
   return best
 end
@@ -458,33 +586,28 @@ function P.Ranks(key, profession, cap, target)
     -- Sure: the built-in lists say so, or the trainer listed the rank when you opened it. Then
     -- trainers nothing is known about (the profession's others, from Questie). Last, ones you
     -- opened whose list didn't show the rank.
-    local sure, unknown, unlikely, seen = {}, {}, {}, {}
-    if known then
-      rank.fee, rank.at, rank.spell = known.fee, known.at, known.spell
-      for _, id in ipairs(P.Teachers(key, known.spell)) do sure[#sure + 1] = id; seen[tostring(id)] = true end
-    end
+    -- Whether you've opened a trainer doesn't matter: the nearest that teaches it (P.NearestTeacher).
+    -- A recorded trainer whose list shows the rank is one more sure candidate; a recorded one is
+    -- the last resort only when nothing else is known (no Questie).
+    local listed, any = {}, {}
+    if known then rank.fee, rank.at, rank.spell = known.fee, known.at, known.spell end
     for _, id in ipairs(keys) do
       local t = ns.db.account.trainers[id]
-      if type(t) == "table" and usable(t, who) and not seen[tostring(id)] then
-        local teaches, listed = false, false
+      if type(t) == "table" and usable(t, who) and not (known and P.Teaches(id, known.spell) == false) then
+        local teaches, shows = false, false
         for _, s in ipairs(list(t.services)) do
           if s.skill == profession then
             teaches = true
-            if type(s.name) == "string" and s.name:sub(1, #rank.name + 1) == rank.name .. " " then listed = true end
+            if type(s.name) == "string" and s.name:sub(1, #rank.name + 1) == rank.name .. " " then shows = true end
           end
         end
-        if teaches and not (known and P.Teaches(id, known.spell) == false) then
-          seen[tostring(id)] = true
-          if listed or (known and P.Teaches(id, known.spell)) then sure[#sure + 1] = id else unlikely[#unlikely + 1] = id end
-        end
+        if teaches then any[#any + 1] = id end
+        if shows then listed[#listed + 1] = id end
       end
     end
-    for _, id in ipairs(P.ProfessionTrainers(key, profession) or {}) do
-      if not seen[tostring(id)] and not (known and P.Teaches(id, known.spell) ~= nil) then unknown[#unknown + 1] = id end
-    end
-    local best = P.NearestOf(key, sure)
-    rank.sure = best ~= nil
-    best = best or P.NearestOf(key, unknown) or P.NearestOf(key, unlikely)
+    local best, sure = P.NearestTeacher(key, profession, known and known.spell, listed)
+    rank.sure = sure
+    best = best or P.NearestOf(key, any)
     if best then
       local t = ns.db.account.trainers[best.npc] or ns.db.account.trainers[tostring(best.npc)]
       rank.who, rank.map, rank.x, rank.y, rank.zone = best.name or (t and t.name), best.map, best.x, best.y, best.zone
@@ -635,12 +758,76 @@ end
 -- Auction prices: Auctionator's own scans
 ----------------------------------------------------------------------
 
--- Auctionator's record for an item ({ m = lowest price last seen, a = { [day] = how many were
--- listed }, h = { [day] = price } }), or nil. Replaced outside the game.
-function P.PriceEntry(item)
+local function rawEntry(item)
   local db = Auctionator and Auctionator.Database and Auctionator.Database.db
   local e = type(db) == "table" and db[tostring(item)] or nil
   return type(e) == "table" and e or nil
+end
+
+local function lastDay(t)
+  local best
+  for day in pairs(list(t)) do
+    local n = tonumber(day)
+    if n and (not best or n > best) then best = n end
+  end
+  return best
+end
+P.LastDay = lastDay
+
+-- The last whole scan of this character's auction house, as PlannerJobs.lua recorded it:
+-- { at = when it began, day = Auctionator's day number for it, out = { [item] = true } } (out: seen
+-- earlier that day, but not in the scan). Nil when there hasn't been one.
+function P.LastScan()
+  local scans = ns.db and ns.db.account and ns.db.account.scans
+  if type(scans) ~= "table" or not ns.PlayerKey then return nil end
+  local ah = info(ns.PlayerKey()).ahKey
+  local scan = ah and scans[ah] or nil
+  -- `n` (how many items the scan priced) is written only for a scan that read the whole auction
+  -- house; records from before that check (2026-12-11) can't be told apart from a cut-short one.
+  return type(scan) == "table" and type(scan.day) == "number" and type(scan.n) == "number" and scan.n > 0
+    and scan or nil
+end
+
+-- Whether the last whole scan of the auction house found none of an item that has a price on
+-- record. Auctionator keeps the last price it saw when an item sells out (the user, 2026-12-06,
+-- sent for a White Bandit Mask: "even after rescanning it wants me to buy a white bandit mask of
+-- which there are none on ah"), so the scan itself is the only word on what's there: an item last
+-- seen before that scan's day, or seen that day but not in the scan, isn't listed. One seen since
+-- (a search) is.
+-- Items a shopping search found none of, for this character's auction house (PlannerJobs.lua):
+-- { [item] = when }, or nil.
+function P.Gone()
+  local all = ns.db and ns.db.account and ns.db.account.gone
+  if type(all) ~= "table" or not ns.PlayerKey then return nil end
+  local ah = info(ns.PlayerKey()).ahKey
+  return ah and type(all[ah]) == "table" and all[ah] or nil
+end
+
+function P.Unlisted(item)
+  local scan = P.LastScan()
+  -- Searched for and none found since the last whole scan (one after it decides by itself).
+  local gone = P.Gone()
+  local id = tonumber(item)
+  if gone and id and type(gone[id]) == "number" and gone[id] > (scan and scan.at or 0) and rawEntry(item) then
+    return true
+  end
+  local e = scan and item ~= nil and rawEntry(item)
+  if not e or type(e.h) ~= "table" then return false end
+  if e.h[tostring(scan.day)] ~= nil or e.h[scan.day] ~= nil then
+    local out = scan.out
+    local id = tonumber(item)
+    return type(out) == "table" and id ~= nil and out[id] == true
+  end
+  local last = lastDay(e.h)
+  return last ~= nil and last < scan.day
+end
+
+-- Auctionator's record for an item ({ m = lowest price last seen, a = { [day] = how many were
+-- listed }, h = { [day] = price } }), or nil; nil too for one the last whole scan didn't find.
+-- Replaced outside the game.
+function P.PriceEntry(item)
+  if P.Unlisted(item) then return nil end
+  return rawEntry(item)
 end
 
 -- Whether there are auction prices at all (Auctionator is installed). Without it, nothing the
@@ -653,15 +840,6 @@ end
 function P.ScanDay()
   local zero = Auctionator and Auctionator.Constants and Auctionator.Constants.SCAN_DAY_0
   return zero and floor((time() - zero) / 86400) or 0
-end
-
-local function lastDay(t)
-  local best
-  for day in pairs(list(t)) do
-    local n = tonumber(day)
-    if n and (not best or n > best) then best = n end
-  end
-  return best
 end
 
 -- Lowest buyout last seen for one, in copper, or nil.
@@ -911,11 +1089,21 @@ end
 -- The market: where to buy one item, and for how much
 ----------------------------------------------------------------------
 
+-- Items the character chose to plan without buying more of: only what's held is used, and the
+-- plan finds another way past the rest (2026-12-11, the user, holding 9 Copper Rods of the 11 a plan
+-- wanted: "just have me do something else instead of whatever the rods are used for"). Set by a
+-- right-click on a buy step or a material in the plan window: chars[key].planWithout[item] = true.
+function P.Without(key)
+  local c = P.Char(key)
+  return c and type(c.planWithout) == "table" and c.planWithout or {}
+end
+
 function P.Market(key)
-  local m = { vendors = P.VendorPrices(key), cache = {} }
+  local m = { vendors = P.VendorPrices(key), cache = {}, without = P.Without(key) }
   -- (price for one, "vendor" or "ah") for the cheapest place to buy, or nil.
   function m.buy(item)
     local hit = m.cache[item]
+    if hit == nil and m.without[item] then hit = false; m.cache[item] = false end
     if hit == nil then
       local unit, source
       local v = m.vendors[item]
@@ -924,12 +1112,14 @@ function P.Market(key)
         -- An ordinary vendor good costs the same everywhere, so the price you've seen is used
         -- with the nearest vendor that sells it, even one you haven't opened, when that one is
         -- clearly closer.
+        -- Whether you've opened that vendor doesn't matter: the nearest seller is named.
         local here = P.Here()
-        local near = here and v.stock == nil and P.VendorGuess(key, item) or nil
+        local near = here and v.stock == nil and (ns.vendorGoods and ns.vendorGoods[item]
+          and P.NearestSeller(key, item, true) or P.VendorGuess(key, item)) or nil
         if near then
           local toNear = P.Distance(here, near)
           local toSeen = v.spot and v.spot.x and P.Distance(here, v.spot) or nil
-          if toNear and (not toSeen or toNear < toSeen * 0.8) then
+          if toNear and (not toSeen or toNear < toSeen) then
             v.name, v.npc = near.name, nil
             v.spot = { map = near.map, x = near.x, y = near.y, zone = near.zone }
           end
@@ -959,6 +1149,10 @@ function P.Market(key)
       end
       local p = P.Price(item)
       if p and (not unit or p < unit) then unit, source = p, "ah" end
+      -- A vendor that's a trip away (another city, another continent) loses to the auction house,
+      -- which every city has, when the auction house has it at all (2026-12-11: "i'm not gonna run
+      -- around the world").
+      if p and source == "vendor" and v and v.spot and P.Far(v.spot) then unit, source = p, "ah" end
       if not unit then
         -- No vendor you've opened sells it and it has no auction price: a vendor from Questie's
         -- data, at an estimated price. An estimate never beats a real price: those vendors
@@ -1004,28 +1198,52 @@ end
 -- 2026-11-24: "that's too much travel time"). So a recipe whose nearest source is far from where
 -- the character stands counts as this much dearer when recipes are compared. It is never added
 -- to what the plan costs. Nil when it's near, on the auction house, or there's no telling.
-P.TRIP = 5000       -- 50s
+-- 2026-12-11, the user, in Ironforge, sent to Stormwind for Formula: Minor Wizard Oil after Booty Bay
+-- and Darnassus the same day: "if i'm using quartermaster. i'm not gonna run around the world. i don't
+-- have time for this." 50s was far too little: a recipe whose crafts vendor at a profit beat it. A trip
+-- now counts as 10g, so a far-off source is taken only when nothing near does the job, and it's weighed
+-- against every place the recipe can be had (the nearest seller of its pattern Questie knows, any
+-- trainer that teaches it), not only the one the plan would name.
+P.TRIP = 100000     -- 10g
 P.TRIP_NEAR = 1500  -- yards: about a city across
-function P.Trip(key, profession, spell, learn)
+-- Whether a place is a trip from where the character stands: farther than P.TRIP_NEAR, or on another
+-- continent or map with no telling how far. Nil when there's nowhere to measure from.
+function P.Far(spot)
   local here = P.Here()
-  if not here or learn.how == "ah" then return nil end
-  local spot
+  if not (here and spot and spot.map and spot.x) then return nil end
+  local d = P.Distance(here, spot)
+  return not (d and d <= P.TRIP_NEAR)
+end
+
+-- The nearest place a recipe can be learned (the way `learn` says), or nil.
+function P.LearnSpot(key, profession, spell, learn)
+  if learn.how == "ah" then return nil end
+  local spots = {}
   if learn.how == "trainer" then
     local ids = P.Teachers(key, spell)
     if learn.npc ~= nil then ids[#ids + 1] = learn.npc end
-    if #ids == 0 then ids = (learn.anyTrainer and P.ProfessionTrainers(key, profession)) or learn.data or {} end
-    spot = P.NearestOf(key, ids)
-  elseif learn.npc ~= nil then
-    spot = P.NearestOf(key, { learn.npc })
-  elseif learn.seller then
-    spot = P.NearestSeller(key, learn.seller, true)
-  elseif learn.data then
-    spot = P.NearestOf(key, learn.data)
+    if #ids == 0 then ids = (learn.anyTrainer and P.TrainersFor(key, profession, spell)) or learn.data or {} end
+    spots[#spots + 1] = P.NearestOf(key, ids)
+  else
+    if learn.npc ~= nil then spots[#spots + 1] = P.NearestOf(key, { learn.npc }) end
+    if learn.data then spots[#spots + 1] = P.NearestOf(key, learn.data) end
+    -- Any vendor of yours that sells the pattern (Questie's data), not only the one on record.
+    local pattern = learn.seller or learn.item
+    if pattern then spots[#spots + 1] = P.NearestSeller(key, pattern, true) end
   end
-  if not (spot and spot.map and spot.x) then return nil end
-  local d = P.Distance(here, spot)
-  if d and d <= P.TRIP_NEAR then return nil end
-  return P.TRIP
+  local here, best = P.Here(), nil
+  for _, s in ipairs(spots) do
+    if s and s.map and s.x and (not best or P.Better(s, 0, best, 0, here)) then best = s end
+  end
+  return best
+end
+
+function P.Trip(key, profession, spell, learn)
+  if not P.Here() or learn.how == "ah" then return nil end
+  local spot = P.LearnSpot(key, profession, spell, learn)
+  if not spot then return nil end
+  if P.Far(spot) then return P.TRIP end
+  return nil
 end
 
 -- Every recipe of the profession this character could use: ones it knows, and ones it can learn
@@ -1036,6 +1254,7 @@ function P.BuildRecipes(key, profession, includeAHPatterns, market)
   local recorded = P.Recipes(key, profession)
   if not recorded then return nil end
   local level = info(key).level or 0
+  P.ZoneLevels() -- read once (Questie's quests), so places too dangerous for the level are known
   local db = P.RecipeDB(key, profession)
   local trainers = P.TrainerOffers(key, profession)
   market = market or P.Market(key)
@@ -1085,9 +1304,15 @@ function P.BuildRecipes(key, profession, includeAHPatterns, market)
             end
           elseif scroll and vendors[scroll] then
             local best
+            -- The cheapest; at the same price the nearest, else the one seen most recently.
+            local here = P.Here()
             for _, entry in ipairs(vendors[scroll]) do
               local it = entry[3]
-              if not it.costs and (it.price or 0) > 0 and (not best or it.price < best[3].price) then best = entry end
+              if not it.costs and (it.price or 0) > 0 and (not best or it.price < best[3].price
+                  or (it.price == best[3].price and better(P.Npc(entry[1]), entry[2].savedAt,
+                    P.Npc(best[1]), best[2].savedAt, here))) then
+                best = entry
+              end
             end
             if not best then
               skip("costs something other than gold")
@@ -1126,6 +1351,8 @@ function P.BuildRecipes(key, profession, includeAHPatterns, market)
             -- Only the other faction's vendors sell it (Pattern: Raptor Hide Harness is Tunkk's, in
             -- Hammerfall): not a vendor's price for you. The auction house, if it's there.
             if shelf and P.Sold(key, scroll) == false then shelf = nil end
+            -- Only sold in zones too dangerous for your level (Booty Bay at level 20): not yet.
+            if shelf and P.SellerSafe(key, scroll) == false then shelf = nil end
             local ahPrice = scroll and includeAHPatterns and P.Price(scroll) or nil
             if dataVendor then
               learn = { how = "vendor", cost = dataGold, skill = required, item = scroll, data = { dataVendor },
@@ -1706,6 +1933,14 @@ function P.PlanSkill(key, profession, target, opts)
       local npc = P.Npc(learn.npc)
       learn.map, learn.x, learn.y, learn.zone = npc.map, npc.x, npc.y, npc.subzone or npc.zone
     end
+    -- A pattern a vendor you opened sells: the nearest vendor that sells it, opened or not.
+    if learn.how == "vendor" and learn.npc ~= nil and learn.item and P.Here() then
+      local shop = P.NearestSeller(key, learn.item, true)
+      if shop and P.Better(shop, 0, learn, 0, P.Here()) then
+        learn.npc, learn.map, learn.x, learn.y, learn.zone, learn.who = nil, shop.map, shop.x, shop.y, shop.zone,
+          shop.name or learn.who
+      end
+    end
     -- A pattern any vendor of its kind sells: the nearest one that does (Questie's data).
     if learn.seller and learn.map == nil then
       local shop = P.NearestSeller(key, learn.seller, true)
@@ -1717,16 +1952,14 @@ function P.PlanSkill(key, profession, target, opts)
     -- Taught by trainers: the nearest one known to teach it, from where you stand (the built-in
     -- lists, and the trainer you opened), not only the one you happened to open.
     if learn.how == "trainer" and learn.spell and (P.Here() or learn.npc == nil) then
-      local ids = P.Teachers(key, learn.spell)
-      if learn.npc ~= nil then ids[#ids + 1] = learn.npc end
-      local spot = #ids > 0 and P.NearestOf(key, ids)
+      local spot = P.NearestTeacher(key, profession, learn.spell, learn.npc ~= nil and { learn.npc } or nil)
       if spot then
         learn.npc, learn.map, learn.x, learn.y, learn.zone = spot.npc, spot.map, spot.x, spot.y, spot.zone
         learn.who = spot.name or learn.who
       end
     end
     -- Any trainer of the profession teaches it: your faction's trainers, when they're known.
-    local ids = learn.anyTrainer and learn.map == nil and P.ProfessionTrainers(key, profession) or learn.data
+    local ids = learn.anyTrainer and learn.map == nil and P.TrainersFor(key, profession, learn.spell) or learn.data
     if ids and learn.map == nil then
       -- A trainer or vendor you haven't opened: the nearest one Questie's data has a place for.
       local here, best = P.Here(), nil

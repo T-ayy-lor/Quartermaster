@@ -18,7 +18,8 @@
 -- worked out when it's picked (planned = true once it is). Each step is
 --   { k = kind, title = "...", sub = "...", icon = itemID, done = true|nil, ... }
 --       "collect" / "buy": done when you hold `target` of `item` (bags and bank), or, without a
---                          target, `n` more than you held when the step came up
+--                          target, `n` more than you held when the step came up; a "collect" with
+--                          `faction` and `rep` (receipts) also once that reputation is reached
 --       "learn":           done when you know `spell`
 --       "make":            done after `n` crafts of `spell`
 --       "craft":           done when `profession` reaches `skill`
@@ -149,8 +150,15 @@ local function PlaceOf(step)
   if step.teach and ns.P and ns.P.Teachers and ns.P.NearestOf and ns.P.Here then
     local ok, spot = pcall(function()
       local here = ns.P.Here()
-      local ids = here and ns.P.Teachers(ns.PlayerKey(), step.teach) or {}
-      local best = #ids > 0 and ns.P.NearestOf(ns.PlayerKey(), ids) or nil
+      if not here then return nil end
+      -- The nearest trainer that teaches it, opened or not (ns.P.NearestTeacher).
+      local best
+      if ns.P.NearestTeacher then
+        best = ns.P.NearestTeacher(ns.PlayerKey(), step.prof or step.profession, step.teach)
+      else
+        local ids = ns.P.Teachers(ns.PlayerKey(), step.teach)
+        best = #ids > 0 and ns.P.NearestOf(ns.PlayerKey(), ids) or nil
+      end
       if best and fixed and not ns.P.Better(best, 0, { map = step.map, x = step.x, y = step.y }, 0, here) then return nil end
       return best
     end)
@@ -158,8 +166,40 @@ local function PlaceOf(step)
       return spot.map, spot.x, spot.y, spot.name or step.where, spot
     end
   end
+  -- A pattern a vendor sells: the nearest of its sellers (Questie's data) from where you are now,
+  -- when that's nearer than the vendor the plan named.
+  if step.k == "learn" and type(step.pattern) == "number" and ns.P and ns.P.NearestSeller and ns.P.Here then
+    local ok, spot = pcall(function()
+      local here = ns.P.Here()
+      local best = here and ns.P.NearestSeller(ns.PlayerKey(), step.pattern, true) or nil
+      if best and fixed and not ns.P.Better(best, 0, { map = step.map, x = step.x, y = step.y }, 0, here) then return nil end
+      return best
+    end)
+    if ok and spot and type(spot.map) == "number" and type(spot.x) == "number" and type(spot.y) == "number" then
+      return spot.map, spot.x, spot.y, spot.name or step.where, spot
+    end
+  end
+  -- An ordinary vendor good (Copper Rod, thread, vials: every trade supplier has them, without limit):
+  -- the nearest seller from where you are now, when that's nearer than the vendor the plan named
+  -- when it was worked out (2026-12-11, the user, in Darnassus, sent to Stormwind for 2 Copper Rods
+  -- that two Darnassus vendors sell: "im not walking all the way there ... just reroute me").
+  if step.k == "buy" and type(step.item) == "number" and ns.P and ns.P.NearestSeller and ns.P.Here then
+    local ok, spot = pcall(function()
+      local here = ns.P.Here()
+      if not here then return nil end
+      local ordinary = ns.vendorGoods and ns.vendorGoods[step.item] ~= nil
+      local best = ns.P.NearestSeller(ns.PlayerKey(), step.item, ordinary)
+      if best and fixed and not ns.P.Better(best, 0, { map = step.map, x = step.x, y = step.y }, 0, here) then return nil end
+      return best
+    end)
+    if ok and spot and type(spot.map) == "number" and type(spot.x) == "number" and type(spot.y) == "number" then
+      local where = spot.name and (spot.zone and (spot.name .. " in " .. spot.zone) or spot.name) or step.where
+      return spot.map, spot.x, spot.y, where, spot
+    end
+  end
   if fixed then return step.map, step.x, step.y, step.where end
 end
+ns.PlanPlaceOf = PlaceOf
 
 -- "Take it from your bank" steps, first in the list: one for each material the plan needs that's
 -- in your bank while your bags don't hold enough. They're kept with the goals (per goal), so a
@@ -486,6 +526,24 @@ local function CanMake(t)
   return most
 end
 
+-- What the materials for one craft still cost: the part of each you don't hold (bags and bank), at
+-- the plan's price for it. Returns copper and whether some of it has no price; nil when the
+-- recipe's materials aren't known.
+local function MatsCost(t, plan)
+  if type(t.req) ~= "table" or #t.req == 0 then return nil end
+  local info = plan and type(plan.items) == "table" and plan.items or {}
+  local total, unpriced = 0, false
+  for _, pair in ipairs(t.req) do
+    local short = math.max(0, (pair[2] or 1) - Count(pair[1], true))
+    if short > 0 then
+      local each = info[pair[1]] and info[pair[1]].each
+      if each then total = total + short * each else unpriced = true end
+    end
+  end
+  return total, unpriced
+end
+ns.PlanMatsCost = MatsCost
+
 -- The first step that isn't done yet.
 local function CurrentStep(v)
   for i, step in ipairs(v.steps) do
@@ -606,6 +664,11 @@ local function IsDone(v, i, step)
     -- Bad luck, but the next recipe carries on from here.
     return true
   elseif k == "buy" or k == "collect" or k == "make" or k == "craft" or k == "currency" or k == "auction" or k == "writ" or k == "rep" then
+    -- Something got for reputation's sake (receipts) is also done once the reputation is there.
+    if k == "collect" and step.rep and step.faction and ns.Reputation then
+      local earned = ns.Reputation(step.faction)
+      if earned and earned >= step.rep then return true end
+    end
     local have, need = Progress(step)
     return have ~= nil and need ~= nil and have >= need
   elseif k == "fill" then
@@ -975,14 +1038,44 @@ local function CanAfford(t)
 end
 
 -- One line of the dropdown: icon, the skill needed, the name in its item quality color and, for
--- a recipe you don't know, its cost in whatever it's paid in (green if you can pay it now, red
+-- a recipe you don't know, its cost in whatever it's paid in (white if you can pay it now, red
 -- if not). In a list, a recipe you know also says how many you could make right now.
-local function GoalLabel(t, plan, inList)
+-- The pieces of a line: a grey word saying what a figure is, the figure in white (red when your gold
+-- doesn't cover it), a grey dot between pieces. The user, 2026-12-06, of lines that were green from end
+-- to end: "it all kinda bleeds together".
+local LABEL = "|cff9d9d9d"
+local SEP = "  " .. LABEL .. "·|r  "
+local COIN = { g = "|cffffd100", s = "|cffc7c7cf", c = "|cffeda55f" }
+
+-- "1g 83s 84c" with the numbers in white and each coin's letter in its own color; all red when short.
+local function Coins(copper, short)
+  local text = Money(copper)
+  if short then return RED .. text .. "|r" end
+  return (text:gsub("(%d+)([gsc])", function(n, coin) return WHITE .. n .. "|r" .. COIN[coin] .. coin .. "|r" end))
+end
+
+local function GoalLabel(t, plan, inList, pct)
   if t.kind == "skill" or t.kind == "multi" then return GOLD .. tostring(t.name) .. "|r" end
   local ready = ""
   if inList and (t.known or t.made) then
     local n = CanMake(t)
-    if n and n > 0 then ready = "   " .. GREEN .. "can make " .. n .. "|r" end
+    if n and n > 0 then ready = SEP .. GREEN .. "can make " .. n .. "|r" end
+  end
+  local money = Try(GetMoney) or 0
+  -- In a list, what the materials for one still cost (the user, 2026-12-06: "i also want cost of
+  -- materials to be listed on these rows, as well as recipe stuff"): the part not held, red when
+  -- your gold doesn't cover it. A recipe you know that you can make now says "can make" instead.
+  local mats = ""
+  if inList and not t.made and ready == "" then
+    local cost, unpriced = MatsCost(t, plan)
+    if cost and cost > 0 then
+      mats = SEP .. LABEL .. "mats|r " .. Coins(cost, money < cost)
+        .. ((unpriced and HasAuctionator()) and (WHITE .. " +|r") or "")
+    elseif cost and unpriced then
+      if HasAuctionator() then mats = SEP .. LABEL .. "mats no price|r" end
+    elseif cost then
+      mats = SEP .. LABEL .. "mats|r " .. GREEN .. "held|r"
+    end
   end
   local have = plan and plan.profession and ns.profSkill and ns.profSkill[plan.profession]
   -- Already crafted: the whole line is grey.
@@ -990,26 +1083,29 @@ local function GoalLabel(t, plan, inList)
     return IconText(t.icon, t) .. GREY .. (t.skill and (t.skill .. "  ") or "") .. tostring(t.name) .. "   made|r" .. ready
   end
   local name = QualityColor(t) .. tostring(t.name) .. "|r"
+  -- In the upgrades list: how many percent better than what's worn (the user, same day: "can it list
+  -- the % upgrade too").
+  if type(pct) == "number" then name = name .. "  " .. GOLD .. ("%+d%%"):format(pct) .. "|r" end
   local skill = ""
   if t.skill then
     local color = (have and t.skill > have) and RED or WHITE
     if t.known then color = DIFF_COLOR[t.diff] or WHITE end
     skill = color .. t.skill .. "|r  "
   end
-  if t.known then return IconText(t.icon, t) .. skill .. name .. ready end
+  if t.known then return IconText(t.icon, t) .. skill .. name .. ready .. mats end
   -- What's shown is what the recipe itself costs to get ("recipe 20s"), until the goal has been
   -- worked out: then it's what the whole plan costs (the user, 2026-11-24, at "Dusky Bracers 20s"
   -- over a 2g plan: "why does it say 20silver").
   local cost = ""
   local total = type(t.costs) == "table" and tonumber(t.costs.total) or nil
   if total and total > 0 then
-    local have = Try(GetMoney) or 0
-    cost = "   " .. (have >= total and GREEN or RED) .. Money(total) .. "|r"
+    -- A goal worked out shows the whole plan's cost, which has the materials in it.
+    mats = ""
+    cost = SEP .. LABEL .. "plan|r " .. Coins(total, money < total)
   elseif t.cost and t.cost ~= "" then
-    local afford = CanAfford(t)
-    cost = "   " .. (afford == true and GREEN or (afford == false and RED or GOLD)) .. "recipe " .. t.cost .. "|r"
+    cost = SEP .. LABEL .. "recipe|r " .. (CanAfford(t) == false and RED or WHITE) .. t.cost .. "|r"
   end
-  return IconText(t.icon, t) .. skill .. name .. cost
+  return IconText(t.icon, t) .. skill .. name .. mats .. cost
 end
 
 -- Selects a recipe in the profession window, when that window is open on the same profession.
@@ -1271,8 +1367,8 @@ local function GoalMenu(_, root, index)
       return CloseDropdowns()
     end)
   end
-  local function add(parent, t)
-    local radio = parent:CreateRadio(GoalLabel(t, plan, true),
+  local function add(parent, t, pct)
+    local radio = parent:CreateRadio(GoalLabel(t, plan, true, pct),
       function() return picked[index] == t.id end,
       function()
         ns.PlanPick(index, t.id)
@@ -1303,8 +1399,9 @@ local function GoalMenu(_, root, index)
         -- Tiers: a heading for each slot at each level, then every option for it.
         for _, section in ipairs(group.sections) do
           sub:CreateTitle(tostring(section.label))
-          for _, id in ipairs(type(section.ids) == "table" and section.ids or {}) do
-            if byId[id] then add(sub, byId[id]) end
+          local pcts = type(section.pct) == "table" and section.pct or {}
+          for i, id in ipairs(type(section.ids) == "table" and section.ids or {}) do
+            if byId[id] then add(sub, byId[id], pcts[i]) end
           end
         end
       else
@@ -1470,7 +1567,8 @@ local function RowTooltip(self)
         0.7, 0.7, 0.7, true)
     end
   end
-  if step.teach and place and npc and npc.name and npc.name ~= step.where then
+  if (step.teach or step.pattern or step.k == "buy") and place and type(npc) == "table" and npc.name and npc.name ~= step.where
+    and not (step.at and tostring(step.at):find(tostring(npc.name), 1, true)) then
     GameTooltip:AddLine("Nearest now: " .. tostring(npc.name) .. (npc.zone and (" in " .. tostring(npc.zone)) or ""), 0.7, 0.7, 0.7, true)
   end
   -- Pointing the way is TomTom's: without it, clicks only craft or search the auction house.
@@ -1483,7 +1581,9 @@ local function RowTooltip(self)
   end
   -- What a click does here.
   local hint
-  if (step.k == "make" or step.k == "craft") and step.spell then
+  if step.k == "craft" and step.spell and ns.PlanEnchantOf and ns.PlanEnchantOf(step) then
+    hint = "Click for the QM Enchant macro: press it once an enchant. It goes on the item you wear there (else one in your bags)."
+  elseif (step.k == "make" or step.k == "craft") and step.spell then
     hint = "Click to go to the recipe, fill in the amount and start crafting."
   elseif step.k == "collect" or step.k == "bank" then
     hint = place and "Click to point the way there." or nil
@@ -1493,6 +1593,12 @@ local function RowTooltip(self)
     hint = "Click to point the way there."
   end
   if hint then GameTooltip:AddLine(hint, 0.5, 0.8, 1, true) end
+  if (step.k == "buy" or step.k == nil) and type(step.item) == "number" then
+    local c = ns.Char()
+    local without = c and type(c.planWithout) == "table" and c.planWithout[step.item]
+    GameTooltip:AddLine(without and "Right-click: allow buying more again."
+      or "Right-click: plan without buying more (only what you hold is used).", 0.5, 0.8, 1, true)
+  end
   GameTooltip:Show()
 end
 
@@ -1619,6 +1725,8 @@ local function MakeList(items, quiet)
   end
   local strings = {}
   for _, it in ipairs(items) do
+    -- So a search of the list that finds none of it is known to be about this item (PlannerJobs.lua).
+    if ns.Planner and ns.Planner.NoteSearchName then ns.Planner.NoteSearchName(it.name, it.item) end
     local str
     if api.ConvertToSearchString then
       local ok, made = pcall(api.ConvertToSearchString, "Quartermaster",
@@ -1691,11 +1799,42 @@ function ns.PlanShoppingList()
 end
 
 -- What clicking a row does.
-local function RowClick(self)
+-- Plan without buying any more of an item (right-click on a buy step or a material): what you hold
+-- is used and the plan is worked out again around the rest. Right-click again (on the material) to
+-- allow it. Returns true when it changed.
+function ns.PlanToggleWithout(item)
+  local c = ns.Char()
+  if not (c and type(item) == "number") then return false end
+  c.planWithout = type(c.planWithout) == "table" and c.planWithout or {}
+  local name = (C_Item and C_Item.GetItemNameByID and Try(C_Item.GetItemNameByID, item)) or ("item " .. item)
+  if c.planWithout[item] then
+    c.planWithout[item] = nil
+    ns.Print(("planning with %s again: buying more is allowed."):format(name))
+  else
+    c.planWithout[item] = true
+    ns.Print(("planning without buying any more %s: only what you hold is used. Right-click it in the materials to allow it again."):format(name))
+  end
+  local plan = Plan()
+  local prefs = plan and plan.profession and ns.Planner.Prefs(plan.profession)
+  -- The plan you were following is worked out again from here, around it.
+  if prefs then prefs.kept = nil end
+  if plan then plan.restored = nil end
+  ns.MarkDirty("plan")
+  ns.PlanRefresh()
+  return true
+end
+
+local function RowClick(self, button)
   local step, v = self.step, View()
   if not (step and v) then return end
   local plan, k = v.plan, step.k
-  if (k == "make" or k == "craft") and step.spell then
+  if button == "RightButton" then
+    if (k == "buy" or k == nil) and type(step.item) == "number" then ns.PlanToggleWithout(step.item) end
+    return
+  end
+  if k == "craft" and step.spell and ns.PlanEnchantOf(step) then
+    ns.PlanEnchantClick(plan, step)
+  elseif (k == "make" or k == "craft") and step.spell then
     CraftStep(plan, step)
   elseif k == "auction" then
     -- The auction house stop: with it open, the Shopping list (made and searched); else the way there.
@@ -1732,7 +1871,7 @@ local function NewRow(parent)
   local row = CreateFrame("Button", nil, parent)
   row:SetWidth(ROW_WIDTH)
   row:EnableMouse(true)
-  if row.RegisterForClicks then row:RegisterForClicks("LeftButtonUp") end
+  if row.RegisterForClicks then row:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
   -- Forever's list-row card; the step you're on lit gold; a faint highlight under the pointer, so
   -- rows read as clickable.
   local card = row:CreateTexture(nil, "BACKGROUND")
@@ -1859,12 +1998,23 @@ local function LayoutStep(row, i, step, current)
   local sub = step.sub
   -- Something a trainer teaches: when a trainer known to teach it is nearer than the one the plan
   -- named, the row names that one (the plan itself stays as it was worked out).
-  if step.teach and not step.done then
+  if (step.teach or step.pattern) and not step.done then
     local place, _, _, name, npc = PlaceOf(step)
-    if place and npc and npc.npc and name and name ~= step.where then
+    if place and npc and (npc.npc or step.pattern) and name and name ~= step.where
+      and not (step.sub and tostring(step.sub):find(tostring(name), 1, true)) then
       sub = (step.k == "rank" and "At " or "") .. tostring(name) .. (npc.zone and (" in " .. tostring(npc.zone)) or "")
         .. (step.cost and (", " .. Money(step.cost)) or "")
         .. ((step.k == "rank" and (step.cap or 0) > 0) and (". It raises the cap past " .. step.cap) or "")
+    end
+  end
+  -- A vendor buy of an ordinary good: the nearest seller from here now (PlaceOf), with the price.
+  if step.k == "buy" and not step.done and step.at then
+    local place, _, _, _, npc = PlaceOf(step)
+    if place and type(npc) == "table" and npc.name and npc.unit == nil and step.at ~= nil then
+      local here = tostring(npc.name) .. (npc.zone and (" in " .. tostring(npc.zone)) or "")
+      if here ~= step.at then
+        sub = here .. ((step.unit and step.n) and (", " .. Money(math.floor(step.unit * step.n + 0.5))) or "")
+      end
     end
   end
   row.sub:SetPoint("TOPLEFT", row.top, "BOTTOMLEFT", 0, -3)
@@ -1911,6 +2061,12 @@ local function LayoutMat(row, mat)
   end
   -- What your other characters could mail over: "(+12 on Ana Brightwood)".
   if mat.also then row.step.note = (row.step.note and (row.step.note .. "  ") or "") .. "(" .. mat.also .. ")" end
+  -- An auction buy the last whole scan found none of: the plan was made when there were some.
+  local gone = short > 0 and mat.where == "auction house" and ns.P and ns.P.Unlisted and Try(ns.P.Unlisted, mat.item) == true
+  if gone then
+    row.step.note = (row.step.note and (row.step.note .. "  ") or "")
+      .. "None were listed when the auction house was last scanned. Refresh works the plan out without it."
+  end
   row.icon:ClearAllPoints(); row.top:ClearAllPoints(); row.tag:ClearAllPoints(); row.sub:ClearAllPoints()
   if row.check then row.check:Hide() end
   if row.lit then row.lit:Hide() end
@@ -1930,7 +2086,7 @@ local function LayoutMat(row, mat)
   cols.bank:SetText(num(bank, WHITE))
   cols.need:SetText(WHITE .. need .. "|r")
   cols.buy:SetText(short > 0 and (RED .. short .. "|r") or (GREEN .. "0|r"))
-  cols.cost:SetText(short == 0 and "" or (mat.each and (GOLD .. Money(cost) .. "|r")
+  cols.cost:SetText(short == 0 and "" or (gone and (RED .. "not listed|r")) or (mat.each and (GOLD .. Money(cost) .. "|r")
     or (HasAuctionator() and (GREY .. "no price|r") or "")))
   for _, fs in pairs(cols) do fs:Show() end
   row:SetHeight(MAT_H)
@@ -2691,6 +2847,547 @@ for _, event in ipairs({ "BAG_UPDATE_DELAYED", "SKILL_LINES_CHANGED", "NEW_RECIP
   "CURRENCY_DISPLAY_UPDATE", "UPDATE_FACTION" }) do
   ns.On(event, function() if Plan() then ns.Later("planCheck", 1, Check) end end)
 end
+----------------------------------------------------------------------
+-- Mail to disenchanter
+----------------------------------------------------------------------
+-- One button under the mailbox window (the user, 2026-12-06: "just give me a 'mail to
+-- disenchanter' button"). A click mails what your plans say to disenchant, out of your bags, to
+-- your disenchanter: 12 to a mail, one mail after another until they're gone, so it works as
+-- often as your bags fill. Who that is isn't typed in: it's the character of yours on the same
+-- ruleset and faction with the most Enchanting, unless you pick another (right-click: your
+-- enchanters, or anyone by name). It shows while the Disenchant choice is in use and the
+-- character at the mailbox isn't an enchanter itself.
+
+local ENCHANTING = 333      -- the Enchanting skill line
+local MAIL_WAIT = 8         -- seconds to wait for the game to say a mail went
+local MAIL_MOST = 40        -- mails in one go, at most
+local sending               -- the run under way: { to, label, set, sent, mails, skip }
+
+local function HasEnchanting(c)
+  local list = type(c) == "table" and type(c.professions) == "table" and c.professions.list
+  for name, p in pairs(type(list) == "table" and list or {}) do
+    if type(p) == "table" and (p.skillLine == ENCHANTING or (p.skillLine == nil and name == "Enchanting")) then
+      return p.skill or 0
+    end
+  end
+end
+
+-- The name the mailbox takes for a recorded character: first name, the game's separator, surname.
+local function MailName(info)
+  if type(info) ~= "table" or type(info.name) ~= "string" or info.name == "" then return nil end
+  local consts = Constants and Constants.CharacterNameSeparatorConsts
+  local sep = consts and consts.CHARACTERNAME_SURNAME_SEPARATOR or " "
+  if type(info.surname) == "string" and info.surname ~= "" then return info.name .. sep .. info.surname end
+  return info.name
+end
+
+-- Which auction house (ruleset and faction) this character is on: the choice is kept per house.
+local function House()
+  local me = ns.Char()
+  local info = me and type(me.info) == "table" and me.info or nil
+  if info and info.ruleset and info.faction then return info.ruleset .. " " .. info.faction, info end
+end
+
+-- Your other characters that can be mailed (same ruleset and faction) and have Enchanting, the
+-- most skilled first.
+function ns.Disenchanters()
+  local out = {}
+  local house, mine = House()
+  local me = ns.PlayerKey()
+  if not (house and ns.db) then return out end
+  for key, c in pairs(ns.db.chars) do
+    local info = type(c) == "table" and c.own and type(c.info) == "table" and c.info or nil
+    local skill = info and key ~= me and info.ruleset == mine.ruleset and info.faction == mine.faction and HasEnchanting(c)
+    local name = skill and MailName(info)
+    if name then out[#out + 1] = { key = key, name = name, label = ns.Pretty(key), skill = skill } end
+  end
+  table.sort(out, function(a, b)
+    if a.skill ~= b.skill then return a.skill > b.skill end
+    return a.key < b.key
+  end)
+  return out
+end
+
+-- Who gets them: the one you picked for this house, else your most skilled enchanter; nil when
+-- there's nobody. { name = what the mailbox takes, label, own = one of your characters }
+function ns.Disenchanter()
+  local house = House()
+  local ui = ns.db and ns.db.account.ui
+  local pick = house and ui and type(ui.disenchanter) == "table" and ui.disenchanter[house] or nil
+  local list = ns.Disenchanters()
+  if type(pick) == "table" then
+    if pick.key then
+      for _, d in ipairs(list) do
+        if d.key == pick.key then d.own = true return d end
+      end
+    elseif type(pick.name) == "string" and pick.name ~= "" then
+      return { name = pick.name, label = pick.name }
+    end
+  end
+  if list[1] then list[1].own = true end
+  return list[1]
+end
+
+-- Picks who gets them: one of your enchanters by key, anyone by name, or nil for the addon's own
+-- choice again.
+function ns.SetDisenchanter(key, name)
+  local house = House()
+  local ui = ns.db and ns.db.account.ui
+  if not (house and ui) then return end
+  ui.disenchanter = type(ui.disenchanter) == "table" and ui.disenchanter or {}
+  name = type(name) == "string" and name:match("^%s*(.-)%s*$") or nil
+  if key then
+    ui.disenchanter[house] = { key = key }
+  elseif name and name ~= "" then
+    ui.disenchanter[house] = { name = name }
+  else
+    ui.disenchanter[house] = nil
+  end
+  ns.MarkDirty("plan")
+  if ns.PaintMailButton then ns.PaintMailButton() end
+end
+
+-- The items your plans say to disenchant: every "Disenchant N X" step of the goals picked.
+local function DisenchantSet()
+  local set = {}
+  for _, plan in pairs(Plans() or {}) do
+    if Valid(plan) then
+      for _, step in ipairs(ViewOf(plan).steps) do
+        if step.k == "sell" and step.how == "disenchant" and step.item then set[step.item] = true end
+      end
+    end
+  end
+  return set
+end
+
+-- The bag slots holding them (never a bound or a locked one), and how many of each item.
+local function DisenchantSlots(set, skip)
+  local slots, counts = {}, {}
+  local C = C_Container
+  if not (C and C.GetContainerNumSlots and C.GetContainerItemInfo) then return slots, counts end
+  for bag = 0, NUM_BAG_SLOTS or 4 do
+    for slot = 1, Try(C.GetContainerNumSlots, bag) or 0 do
+      local info = Try(C.GetContainerItemInfo, bag, slot)
+      local id = type(info) == "table" and info.itemID
+      if id and set[id] and not info.isBound and not info.isLocked and not (skip and skip[bag .. ":" .. slot]) then
+        local n = info.stackCount or 1
+        slots[#slots + 1] = { bag = bag, slot = slot, item = id, n = n }
+        counts[id] = (counts[id] or 0) + n
+      end
+    end
+  end
+  return slots, counts
+end
+
+-- What a click would send, in words: "34 Nightscape Headband, 2 Dusky Belt"; nil for nothing.
+local function DisenchantWords(counts)
+  local parts = {}
+  for id, n in pairs(counts) do
+    local name = (ns.P and ns.P.ItemName and ns.P.ItemName(id)) or ("item " .. id)
+    parts[#parts + 1] = n .. " " .. tostring(name)
+  end
+  table.sort(parts)
+  return #parts > 0 and table.concat(parts, ", ") or nil
+end
+
+local function MailboxOpen()
+  return (MailFrame and MailFrame.IsShown and MailFrame:IsShown()) and true or false
+end
+
+local function StopSending(why)
+  local run = sending
+  sending = nil
+  if not run then return end
+  if ClearCursor then Try(ClearCursor) end
+  if run.sent > 0 then
+    ns.Print(("mailed %d item%s to %s to disenchant%s"):format(run.sent, run.sent == 1 and "" or "s", run.label,
+      why and (". " .. why) or "."))
+  elseif why then
+    ns.Print(why)
+  end
+  if ns.PaintMailButton then ns.PaintMailButton() end
+  ns.Later("planCheck", 1, Check)
+end
+
+-- Attaches the next 12 and sends them; the game's answer (MAIL_SEND_SUCCESS) starts the next mail.
+local function SendMore()
+  local run = sending
+  if not run then return end
+  if not MailboxOpen() then return StopSending("The mailbox closed before everything went.") end
+  if run.mails >= MAIL_MOST then return StopSending("That's enough mails for one go: click again for the rest.") end
+  local slots = DisenchantSlots(run.set, run.skip)
+  if #slots == 0 then return StopSending() end
+  local C = C_Container
+  local most, n, count = ATTACHMENTS_MAX_SEND or 12, 0, 0
+  if ClearCursor then Try(ClearCursor) end
+  for _, s in ipairs(slots) do
+    if n >= most then break end
+    Try(C.PickupContainerItem, s.bag, s.slot)
+    Try(ClickSendMailItemButton, n + 1)
+    if CursorHasItem and Try(CursorHasItem) then
+      -- The mailbox wouldn't take it: put it back and leave that slot alone.
+      Try(ClearCursor)
+      run.skip[s.bag .. ":" .. s.slot] = true
+    else
+      n, count = n + 1, count + s.n
+    end
+  end
+  if n == 0 then return StopSending("The mailbox wouldn't take what's left.") end
+  local postage = GetSendMailPrice and Try(GetSendMailPrice) or 0
+  if type(postage) == "number" and (Try(GetMoney) or 0) < postage then
+    if ClearSendMail then Try(ClearSendMail) end
+    return StopSending("You don't have the postage (" .. Money(postage) .. ").")
+  end
+  run.batch, run.mails = count, run.mails + 1
+  local mail = run.mails
+  Try(SendMail, run.to, "de", "")
+  -- Its own timer (ns.Later keeps one timer a key, which would cut a later mail's wait short).
+  C_Timer.After(MAIL_WAIT, function()
+    if sending == run and run.mails == mail and run.batch then
+      if ClearSendMail then Try(ClearSendMail) end
+      StopSending("The mailbox didn't answer: check the name (" .. run.to .. ").")
+    end
+  end)
+end
+
+-- The click: mails what your plans say to disenchant to your disenchanter.
+function ns.MailToDisenchanter()
+  if sending then return end
+  local who = ns.Disenchanter()
+  if not who then
+    return ns.Print("none of your characters here has Enchanting yet. Right-click the button to name who gets them.")
+  end
+  if not MailboxOpen() then return ns.Print("open a mailbox first.") end
+  if not (C_Container and C_Container.PickupContainerItem and ClickSendMailItemButton and SendMail) then
+    return ns.Print("this client can't attach mail from an addon: send them yourself.")
+  end
+  local set = DisenchantSet()
+  local slots = DisenchantSlots(set)
+  if #slots == 0 then
+    return ns.Print(next(set) and "nothing in your bags to send: your plan's disenchant items aren't made yet."
+      or "nothing to send: no plan of yours has a Disenchant step.")
+  end
+  sending = { to = who.name, label = who.label, set = set, sent = 0, mails = 0, skip = {} }
+  if ns.PaintMailButton then ns.PaintMailButton() end
+  SendMore()
+end
+function ns.MailSending() return sending ~= nil end
+
+ns.On("MAIL_SEND_SUCCESS", function()
+  local run = sending
+  if not (run and run.batch) then return end
+  run.sent, run.batch = run.sent + run.batch, nil
+  C_Timer.After(0.4, function() if sending == run then SendMore() end end)
+end)
+ns.On("MAIL_FAILED", function()
+  local run = sending
+  if not (run and run.batch) then return end
+  run.batch = nil
+  if ClearSendMail then Try(ClearSendMail) end
+  StopSending("The game refused the mail to " .. run.to .. ": check the name.")
+end)
+ns.On("MAIL_CLOSED", function()
+  if sending then StopSending("The mailbox closed before everything went.") end
+end)
+
+-- The right-click menu: who gets them.
+local function DisenchanterMenu(owner)
+  if not (MenuUtil and MenuUtil.CreateContextMenu) then return end
+  MenuUtil.CreateContextMenu(owner, function(_, root)
+    root:CreateTitle("Send to")
+    local now = ns.Disenchanter()
+    for _, d in ipairs(ns.Disenchanters()) do
+      root:CreateRadio(d.label .. GREY .. "  Enchanting " .. tostring(d.skill) .. "|r",
+        function() return now ~= nil and now.name == d.name end,
+        function() ns.SetDisenchanter(d.key) end)
+    end
+    if now and not now.own then
+      root:CreateRadio(now.label, function() return true end, function() end)
+    end
+    root:CreateButton("Someone else...", function()
+      if StaticPopup_Show then StaticPopup_Show("QUARTERMASTER_DISENCHANTER") end
+    end)
+  end)
+end
+
+if StaticPopupDialogs then
+  StaticPopupDialogs["QUARTERMASTER_DISENCHANTER"] = {
+    text = "Who disenchants for you? Type the character's name as you would on a letter.",
+    button1 = ACCEPT or "Accept", button2 = CANCEL or "Cancel",
+    hasEditBox = true, maxLetters = 77, timeout = 0, whileDead = true, hideOnEscape = true,
+    OnAccept = function(self)
+      local box = self.EditBox or self.editBox
+      ns.SetDisenchanter(nil, box and box:GetText() or nil)
+    end,
+    EditBoxOnEnterPressed = function(self)
+      local parent = self:GetParent()
+      ns.SetDisenchanter(nil, self:GetText())
+      if parent and parent.Hide then parent:Hide() end
+    end,
+    EditBoxOnEscapePressed = function(self)
+      local parent = self:GetParent()
+      if parent and parent.Hide then parent:Hide() end
+    end,
+  }
+end
+
+-- Shows, words and dims the button for what's true now.
+function ns.PaintMailButton()
+  local b = ns.mailButton
+  if not b then return end
+  local use = ns.P and ns.P.Crafts and ns.P.Crafts() == "disenchant" and not HasEnchanting(ns.Char())
+  b:SetShown(use and true or false)
+  if not use then return end
+  local who = ns.Disenchanter()
+  b:SetText(sending and "Mailing..." or "Mail to disenchanter")
+  b:SetWidth(math.max(150, ((b.GetTextWidth and b:GetTextWidth()) or 0) + 28))
+  local _, counts = DisenchantSlots(DisenchantSet())
+  b.words, b.who = DisenchantWords(counts), who
+  if b.SetEnabled then b:SetEnabled(not sending) end
+  if b.SetAlpha then b:SetAlpha((who and b.words and not sending) and 1 or 0.6) end
+end
+
+local function MakeMailButton()
+  local host = MailFrame
+  if ns.mailButton or not (host and CreateFrame) then return end
+  local ok, b = pcall(CreateFrame, "Button", "QuartermasterMailButton", host, "SharedButtonSmallTemplate")
+  if not ok or not b then b = CreateFrame("Button", "QuartermasterMailButton", host, "UIPanelButtonTemplate") end
+  ns.mailButton = b
+  b:SetSize(150, 22)
+  b:SetText("Mail to disenchanter")
+  -- Under the window, at the right: its own tabs hang under it at the left.
+  b:SetPoint("TOPRIGHT", host, "BOTTOMRIGHT", -6, -1)
+  b:SetFrameStrata("HIGH")
+  b:SetFrameLevel(50)
+  if b.RegisterForClicks then b:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+  b:SetScript("OnClick", function(self, button)
+    if button == "RightButton" then
+      ns.Run("mailMenu", DisenchanterMenu, self)
+    else
+      ns.Run("mailSend", ns.MailToDisenchanter)
+    end
+  end)
+  b:SetScript("OnEnter", function(self)
+    ns.PaintMailButton()
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Mail to disenchanter")
+    if not self.who then
+      GameTooltip:AddLine("None of your characters here has Enchanting yet.", 1, 0.5, 0.25, true)
+    elseif self.words then
+      GameTooltip:AddLine(("Sends %s to %s."):format(self.words, self.who.label), 1, 1, 1, true)
+    else
+      GameTooltip:AddLine(("Nothing in your bags to send to %s yet."):format(self.who.label), 1, 1, 1, true)
+    end
+    GameTooltip:AddLine("Right-click to pick who gets them.", 0.5, 0.5, 0.5, true)
+    GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+ns.On("MAIL_SHOW", function()
+  ns.Run("mailButton", MakeMailButton)
+  ns.Later("mailPaint", 0.2, ns.PaintMailButton)
+end)
+ns.On("BAG_UPDATE_DELAYED", function()
+  if ns.mailButton and MailboxOpen() and not sending then ns.Later("mailPaint", 0.2, ns.PaintMailButton) end
+end)
+
+----------------------------------------------------------------------
+-- The enchanting macro
+----------------------------------------------------------------------
+
+-- An enchant that goes on gear (Enchant Chest - Inferior Stamina) isn't made by pressing Create: it
+-- needs an item to go on, and the profession window makes one at a time. So a character macro,
+-- "QM Enchant", is kept on the next enchant step of the plan: cast it, put it on the item (the one
+-- worn in that slot, else one in the bags that goes there), and confirm the game's question about
+-- replacing the old enchant. One press an enchant; a second press confirms when the game asks
+-- (2026-12-11, the user: "for object enchants, we need a macro to process enchanting items").
+-- Rods, oils and wands are made like any other craft and don't use it.
+local ENCHANT_MACRO = "QM Enchant"
+local MACRO_ICON = 134400 -- the question mark: the macro shows the spell's icon (#showtooltip)
+-- What the recipe's name says it goes on: the slot worn, and the kinds of item that go there.
+local ENCHANT_SLOTS = {
+  ["Chest"] = { 5, { INVTYPE_CHEST = true, INVTYPE_ROBE = true } },
+  ["Bracer"] = { 9, { INVTYPE_WRIST = true } },
+  ["Cloak"] = { 15, { INVTYPE_CLOAK = true } },
+  ["Boots"] = { 8, { INVTYPE_FEET = true } },
+  ["Gloves"] = { 10, { INVTYPE_HAND = true } },
+  ["Shield"] = { 17, { INVTYPE_SHIELD = true } },
+  ["2H Weapon"] = { 16, { INVTYPE_2HWEAPON = true } },
+  ["Weapon"] = { 16, { INVTYPE_WEAPON = true, INVTYPE_WEAPONMAINHAND = true, INVTYPE_2HWEAPON = true,
+    INVTYPE_WEAPONOFFHAND = true } },
+}
+
+-- The recipe's name, and what it goes on ({ slot, kinds }), for an enchant that goes on gear; nil else.
+local function EnchantOf(step)
+  if not (step and step.k == "craft" and step.spell) then return nil end
+  local name = C_Spell and C_Spell.GetSpellName and Try(C_Spell.GetSpellName, step.spell)
+  if type(name) ~= "string" then
+    local ref = ns.P and ns.P.RecipeRef and ns.P.RecipeRef(step.spell)
+    name = ref and ref.n or tostring(step.title or ""):gsub("^Craft ", "")
+  end
+  local where = type(name) == "string" and name:match("^Enchant (.-) %- ")
+  local slot = where and ENCHANT_SLOTS[where]
+  if not slot then return nil end
+  return name, slot
+end
+ns.PlanEnchantOf = EnchantOf
+
+-- What the enchant goes on: an ItemLocation for the piece worn there, else for one in the bags that
+-- goes there; with its link. Nil when there's none.
+local function EnchantTarget(slot)
+  local IL = ItemLocation
+  local worn = Try(GetInventoryItemID, "player", slot[1])
+  if worn then
+    local link = Try(GetInventoryItemLink, "player", slot[1])
+    return IL and IL.CreateFromEquipmentSlot and IL:CreateFromEquipmentSlot(slot[1]), link or ("item " .. worn)
+  end
+  local C = C_Container
+  for bag = 0, 5 do
+    local n = C and C.GetContainerNumSlots and Try(C.GetContainerNumSlots, bag) or 0
+    for s = 1, n do
+      local info = C.GetContainerItemInfo and Try(C.GetContainerItemInfo, bag, s)
+      local id = type(info) == "table" and info.itemID or nil
+      local loc
+      if id and C_Item and C_Item.GetItemInfoInstant then
+        local _, _, _, equip = Try(C_Item.GetItemInfoInstant, id)
+        loc = equip
+      end
+      if loc and slot[2][loc] then
+        return IL and IL.CreateFromBagAndSlot and IL:CreateFromBagAndSlot(bag, s), info.hyperlink or ("item " .. id)
+      end
+    end
+  end
+end
+
+-- The next enchant step of the plan showing that isn't done: (step, recipe name, what it goes on).
+function ns.PlanNextEnchant()
+  local v = View()
+  for _, step in ipairs(v and v.steps or {}) do
+    if not step.done then
+      local name, slot = EnchantOf(step)
+      if name then return step, name, slot end
+    end
+  end
+end
+
+-- On Forever an enchant is crafted on an item, as the profession window does it
+-- (C_TradeSkillUI.CraftEnchant with the item's place); "/cast <recipe>" does nothing (2026-12-11,
+-- the user, of the first macro: "the macro doesnt work"). So the macro clicks a hidden button of
+-- ours, and the button does what the window's Create does for the next enchant step.
+local enchantSaid -- the item last named in chat, so it's said once
+local enchantAsked = 0 -- when we last started an enchant: the game's "replace the enchant?" after it is answered yes
+local function EnchantNow()
+  local step, name, slot = ns.PlanNextEnchant()
+  if not step then ns.Print("no enchant step left in the plan.") return end
+  local T = C_TradeSkillUI
+  if not (T and T.CraftEnchant) then ns.Print("this client can't craft an enchant from an addon.") return end
+  local where, target = EnchantTarget(slot)
+  if not where then ns.Print("nothing to put " .. name .. " on: wear or carry an item for that slot.") return end
+  local v = View()
+  local plan = v and v.plan and v.plan.profession == "Enchanting" and v.plan or { profession = "Enchanting" }
+  -- The Enchanting window must be open (the game crafts only there); the recipe is shown in it too.
+  local host = _G.ProfessionsFrame or _G.TradeSkillFrame
+  local open = host and host.IsShown and host:IsShown() and ns.PlanOpenProfession
+    and ns.PlanOpenProfession() == plan.profession
+  if open then SelectInProfessionWindow(plan, "recipe:" .. tostring(step.spell)) end
+  if not open then
+    if T.OpenRecipe then pcall(T.OpenRecipe, step.spell) end
+    ns.Print("opening Enchanting. Press again to enchant.")
+    return
+  end
+  if target ~= enchantSaid then
+    enchantSaid = target
+    ns.Print(("%s goes on %s (it replaces that item's enchant)."):format(name, tostring(target)))
+  end
+  enchantAsked = GetTime()
+  local ok, err = pcall(T.CraftEnchant, step.spell, 1, nil, where)
+  if not ok then enchantAsked = 0; ns.Print("the game refused the enchant: " .. tostring(err)) end
+end
+ns.PlanEnchantNow = EnchantNow
+
+local enchantButton
+local function EnchantButton()
+  if not enchantButton then
+    enchantButton = CreateFrame("Button", "QuartermasterEnchantButton", UIParent)
+    enchantButton:Hide()
+    enchantButton:RegisterForClicks("AnyUp", "AnyDown")
+    -- Once a press, whether the game sends the macro's click as key down, key up or both.
+    local last = 0
+    enchantButton:SetScript("OnClick", function()
+      local now = GetTime()
+      if now - last < 0.4 then return end
+      last = now
+      EnchantNow()
+    end)
+  end
+  return enchantButton
+end
+EnchantButton()
+
+-- The game asks before replacing an enchant: answered yes when it's the enchant we just started.
+ns.On("REPLACE_TRADESKILL_ENCHANT", function()
+  if GetTime() - enchantAsked > 5 then return end
+  enchantAsked = 0
+  local I = C_Item
+  if I and I.ReplaceTradeskillEnchant and pcall(I.ReplaceTradeskillEnchant) then
+    C_Timer.After(0, function() Try(StaticPopup_Hide, "REPLACE_TRADESKILL_ENCHANT") end)
+  end
+end)
+
+local function MacrosLoaded()
+  local general, perChar = Try(GetNumMacros)
+  return (general or 0) + (perChar or 0) > 0
+end
+
+local MACRO_BODY = "/click QuartermasterEnchantButton LeftButton"
+-- Keeps "QM Enchant" (a click on our button), with the next enchant's icon. Made only once there is
+-- one; out of combat only. Returns the macro's index, or nil (and why).
+function ns.PlanEnchantMacro(make)
+  if Try(InCombatLockdown) then return nil, "combat" end
+  local step, name, slot = ns.PlanNextEnchant()
+  local index = Try(GetMacroIndexByName, ENCHANT_MACRO) or 0
+  if not step then return index > 0 and index or nil, "none" end
+  if not MacrosLoaded() then return nil, "loading" end
+  local icon = C_Spell and C_Spell.GetSpellTexture and Try(C_Spell.GetSpellTexture, step.spell)
+  icon = type(icon) == "number" and icon or MACRO_ICON
+  if index == 0 then
+    if not make then return nil, "unmade" end
+    pcall(CreateMacro, ENCHANT_MACRO, icon, MACRO_BODY, true)
+    index = Try(GetMacroIndexByName, ENCHANT_MACRO) or 0
+    if index == 0 then return nil, "full" end
+  else
+    local _, oldIcon, old = Try(GetMacroInfo, index)
+    if old ~= MACRO_BODY or oldIcon ~= icon then pcall(EditMacro, index, ENCHANT_MACRO, icon, MACRO_BODY) end
+  end
+  return index, EnchantTarget(slot) and "ready" or "notarget"
+end
+
+-- A click on an enchant step does one enchant, as the macro does. The first time, the macro is made
+-- and put on the cursor, for pressing again and again.
+local function EnchantClick(plan, step)
+  local had = (Try(GetMacroIndexByName, ENCHANT_MACRO) or 0) > 0
+  if not had then
+    local index, why = ns.PlanEnchantMacro(true)
+    if why == "full" then
+      ns.Print("couldn't make the " .. ENCHANT_MACRO .. " macro: your character macros may be full.")
+    elseif index then
+      Try(PickupMacro, index)
+      ns.Print("the " .. ENCHANT_MACRO .. " macro is on your cursor: put it on an action bar and press it, once an"
+        .. " enchant. It follows the plan's next enchant by itself.")
+    end
+  end
+  EnchantNow()
+end
+ns.PlanEnchantClick = EnchantClick
+
+for _, event in ipairs({ "BAG_UPDATE_DELAYED", "PLAYER_EQUIPMENT_CHANGED", "PLAYER_REGEN_ENABLED", "UPDATE_MACROS" }) do
+  ns.On(event, function()
+    -- Only a macro already made is kept up to date; it's made by a click on an enchant step.
+    if (Try(GetMacroIndexByName, ENCHANT_MACRO) or 0) > 0 then ns.Later("enchantMacro", 0.5, ns.PlanEnchantMacro) end
+  end)
+end
+
 ns.On("UNIT_SPELLCAST_SUCCEEDED", OnCraft)
 ns.On("PLAYER_ENTERING_WORLD", function()
   ns.Later("planCheck", 5, Check)

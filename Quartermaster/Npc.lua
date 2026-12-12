@@ -190,6 +190,8 @@ local function SaveTrainer()
   ns.SaveShared("trainers", key, {
     npc = type(key) == "number" and key or nil, name = npcName,
     faction = info.faction, ruleset = info.ruleset, services = services,
+    -- Who opened it: the list hides what that character already knew.
+    by = ns.PlayerKey and ns.PlayerKey() or nil,
   })
 end
 

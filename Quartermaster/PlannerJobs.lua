@@ -190,11 +190,14 @@ function P.NpcPlaces(id)
       for area, points in pairs(spawns) do
         local map = zones:GetUiMapIdByAreaId(area)
         if type(map) == "number" and type(points) == "table" then
+          -- The zone it's in (Booty Bay is in Stranglethorn), for how dangerous it is (P.TooHigh).
+          local zone = zones.GetParentZoneId and zones:GetParentZoneId(area) or area
           -- An NPC that walks about has many points; the first few are enough to find it.
           for i = 1, math.min(#points, 3) do
             local pt = points[i]
             if type(pt) == "table" and type(pt[1]) == "number" and type(pt[2]) == "number" and pt[1] >= 0 then
-              list[#list + 1] = { map = map, x = pt[1], y = pt[2], name = type(name) == "string" and name or nil }
+              list[#list + 1] = { map = map, x = pt[1], y = pt[2], name = type(name) == "string" and name or nil,
+                area = zone }
             end
           end
         end
@@ -225,7 +228,12 @@ function P.ProfessionTrainers(key, profession)
     local found = {}
     for i = 1, #ids do
       local friendly = db.QueryNPCSingle(ids[i], "friendlyToFaction")
-      if type(friendly) ~= "string" or mine == "" or friendly:find(mine, 1, true) then found[#found + 1] = ids[i] end
+      -- Specialization trainers (Elemental Leatherworking and the like) teach only their own few
+      -- patterns: never one to send anyone to for a recipe or a rank.
+      local title = db.QueryNPCSingle(ids[i], "subName")
+      if (type(friendly) ~= "string" or mine == "" or friendly:find(mine, 1, true)) and not P.Specialist(title) then
+        found[#found + 1] = ids[i]
+      end
     end
     return #found > 0 and found or nil
   end)
@@ -427,15 +435,81 @@ function P.NearestSeller(key, item, known)
   end
   if not list then return nil end
   local here, best = P.Here(), nil
-  for _, id in ipairs(list) do
-    for _, spot in ipairs(P.NpcPlaces(id) or {}) do
-      if not best or P.Better(spot, 0, best, 0, here) then best = spot end
+  -- A seller in a zone too dangerous for your level only when there's no other.
+  for pass = 1, 2 do
+    for _, id in ipairs(list) do
+      for _, spot in ipairs(P.NpcPlaces(id) or {}) do
+        if (pass == 2 or not P.TooHigh(key, spot)) and (not best or P.Better(spot, 0, best, 0, here)) then best = spot end
+      end
     end
+    if best then break end
   end
   if not best then return nil end
   local info = C_Map and C_Map.GetMapInfo and ns.Try(C_Map.GetMapInfo, best.map)
   return { name = best.name or "a vendor", map = best.map, x = best.x, y = best.y,
     zone = info and info.name or nil }
+end
+
+-- Whether a vendor of your faction sells an item somewhere not too dangerous for your level: true,
+-- false (every seller Questie knows stands in a zone whose quests start more than P.DANGER levels
+-- above yours), nil when that can't be told (no Questie, no sellers, zone levels not read).
+function P.SellerSafe(key, item)
+  if P.NearestSeller(key, item, true) == nil then return nil end
+  local list = everySeller[item]
+  if not list or next(P.ZoneLevels() or {}) == nil then return nil end
+  for _, id in ipairs(list) do
+    for _, spot in ipairs(P.NpcPlaces(id) or {}) do
+      if not P.TooHigh(key, spot) then return true end
+    end
+  end
+  return false
+end
+
+-- Each zone's levels, from the levels of Questie's quests there (as Questie's own Journey does): the
+-- narrowest range three quarters of them fall in, by zone ({ low, high }; capitals have quests of
+-- every level, so they come out low). Read once, a little at a time; nil without Questie.
+local zoneLevels
+function P.ZoneLevels()
+  if zoneLevels then return zoneLevels end
+  if not (type(QuestieLoader) == "table" and QuestieLoader.ImportModule) then return nil end
+  local ok, db = pcall(QuestieLoader.ImportModule, QuestieLoader, "QuestieDB")
+  local okZ, zones = pcall(QuestieLoader.ImportModule, QuestieLoader, "ZoneDB")
+  -- Questie may still be starting up: ask again next time.
+  if not (ok and okZ) or type(db) ~= "table" or type(db.QuestPointers) ~= "table" or not db.QueryQuestSingle then return nil end
+  local quests = {}
+  for quest in pairs(db.QuestPointers) do quests[#quests + 1] = quest end
+  local by = {}
+  local function read(quest)
+    local zone = db.QueryQuestSingle(quest, "zoneOrSort")
+    local level = db.QueryQuestSingle(quest, "questLevel")
+    if type(zone) == "number" and zone > 0 and type(level) == "number" and level > 0 then
+      zone = (type(zones) == "table" and zones.GetParentZoneId and zones:GetParentZoneId(zone)) or zone
+      by[zone] = by[zone] or {}
+      table.insert(by[zone], level)
+    end
+  end
+  for i, quest in ipairs(quests) do
+    pcall(read, quest)
+    -- (Not inside the pcall: the game's Lua can't pause there.)
+    if i % 200 == 0 then P.Yield() end
+  end
+  local out = {}
+  for zone, levels in pairs(by) do
+    if #levels >= 5 then
+      table.sort(levels)
+      local need = math.max(1, math.ceil(#levels * 0.75))
+      local low, high
+      for i = 1, #levels - need + 1 do
+        if not low or levels[i + need - 1] - levels[i] < high - low then low, high = levels[i], levels[i + need - 1] end
+      end
+      out[zone] = { low = low, high = high }
+    end
+  end
+  zoneLevels = out
+  return out
+end
+function P.ZoneLevel(area)
+  return zoneLevels and area and zoneLevels[area] or nil
 end
 
 -- Whether a vendor your faction can use sells an item, from Questie's data: true, false (vendors
@@ -988,6 +1062,174 @@ function Planner.PricesChanged()
   end
   return false
 end
+
+-- What a whole scan of the auction house didn't find. Auctionator keeps an item's last price
+-- when none is listed any more and says nothing of it, so its scans are watched: every price it
+-- files is timed, and when a whole scan ends, account.scans[<this auction house>] = { at, day,
+-- out } is what P.Unlisted (Planner.lua) goes by: `day` is the day Auctionator filed the scan
+-- under, `out` the items it had seen earlier that day that the scan didn't find. (Ones last seen
+-- on an earlier day need no list.) Auctionator's files are never changed: its price setter is
+-- hooked and its own scan events are listened to.
+local seenAt, scanBegan, hookedDb, listening = {}, nil, nil, false
+local SCAN_SHARE = 0.5
+local lastDay = P.LastDay
+
+local function NoteScan()
+  local db = Auctionator.Database and Auctionator.Database.db
+  local ah = P.Info(ns.PlayerKey()).ahKey
+  local began = scanBegan
+  scanBegan = nil
+  if not (began and type(db) == "table" and ah and ns.db and ns.db.account) then return end
+  -- The day the scan was filed under: the newest day of anything it priced. (Not today's number
+  -- worked out here: Auctionator keeps the day it started the session on.)
+  local day
+  for key, at in pairs(seenAt) do
+    if at >= began then
+      local e = db[key]
+      day = type(e) == "table" and P.LastDay(e.h) or nil
+      if day then break end
+    end
+  end
+  if not day then return end -- it priced nothing: nothing to go by
+  local out, found, recent = {}, 0, 0
+  local text = tostring(day)
+  for key, e in pairs(db) do
+    local id = tonumber(key)
+    if type(e) == "table" and type(e.h) == "table" then
+      local seen = (seenAt[key] or 0) >= began
+      if seen then found = found + 1 end
+      local last = lastDay(e.h)
+      if last and last >= day - 1 then recent = recent + 1 end
+      if id and not seen and (e.h[text] ~= nil or e.h[day] ~= nil) then out[id] = true end
+    end
+  end
+  -- Auctionator says a scan is complete when it stops, not when it has read the whole auction house:
+  -- a browse search landing mid-scan ends it with that search's few results (2026-12-11, a "scan" that
+  -- priced 9 items made 6,122 count as sold out, Peacebloom and Murloc Eye with them, and every
+  -- Alchemy plan stopped at what the user held). A scan counts only when it priced at least half of
+  -- what was on sale that day or the day before.
+  if found < SCAN_SHARE * recent then return end
+  ns.db.account.scans = type(ns.db.account.scans) == "table" and ns.db.account.scans or {}
+  ns.db.account.scans[ah] = { at = began, day = day, out = out, n = found }
+end
+
+-- A shopping search that finds none of an item (2026-12-11, the user, sent to buy Copper Rods that
+-- Auctionator had seen 6 of that morning: "there's no copper rods on ah"). Auctionator files nothing
+-- for a search with no results, so its Shopping tab's own events are listened to: what each exact
+-- term was (SearchStart) and what came back (SearchEnd). An item searched for by its exact name with
+-- none listed goes in account.gone[<auction house>][item] = when; P.Unlisted (Planner.lua) goes by it
+-- until a price for the item is filed again (the hook below) or a whole scan comes after it.
+local searchNames = {}   -- name -> item, for the names the shopping list was made from
+local searching          -- { [item] = true } for the exact terms of the search running
+function Planner.NoteSearchName(name, item)
+  if type(name) == "string" and type(item) == "number" then searchNames[name] = item end
+end
+
+local function TermItem(term)
+  if type(term) ~= "string" then return nil end
+  local split = Auctionator.Search and Auctionator.Search.SplitAdvancedSearch
+  local ok, parsed = false, nil
+  if split then ok, parsed = pcall(split, term) end
+  local name, exact
+  if ok and type(parsed) == "table" then
+    name, exact = parsed.searchString, parsed.isExact
+  else
+    name = term:match('^"([^"]+)"')
+    exact = name ~= nil
+  end
+  if not (exact and type(name) == "string" and name ~= "") then return nil end
+  local item = searchNames[name] or P.ItemByName(name)
+  if not item and C_Item and C_Item.GetItemInfoInstant then
+    item = ns.Try(C_Item.GetItemInfoInstant, name)
+  end
+  return type(item) == "number" and item or nil
+end
+
+local function SearchStarted(terms)
+  searching = {}
+  for _, term in ipairs(type(terms) == "table" and terms or {}) do
+    local item = TermItem(term)
+    if item then searching[item] = true end
+  end
+end
+
+local function SearchEnded(results)
+  local wanted = searching
+  searching = nil
+  local ah = P.Info(ns.PlayerKey()).ahKey
+  if not (wanted and next(wanted) and ah and ns.db and ns.db.account) then return end
+  local found = {}
+  for _, row in ipairs(type(results) == "table" and results or {}) do
+    local key = type(row) == "table" and row.itemKey
+    local id = type(key) == "table" and key.itemID or nil
+    if not id and type(row) == "table" and type(row.itemString) == "string" then
+      id = tonumber(row.itemString:match("item:(%d+)"))
+    end
+    if id and not row.noneAvailable and (tonumber(row.totalQuantity) or 1) > 0 then found[id] = true end
+  end
+  ns.db.account.gone = type(ns.db.account.gone) == "table" and ns.db.account.gone or {}
+  local gone = ns.db.account.gone[ah] or {}
+  ns.db.account.gone[ah] = gone
+  for item in pairs(wanted) do
+    if found[item] then gone[item] = nil else gone[item] = time() end
+  end
+end
+
+local scanListener = {}
+function scanListener:ReceiveEvent(event, ...)
+  local inc = Auctionator.IncrementalScan and Auctionator.IncrementalScan.Events or {}
+  local full = Auctionator.FullScan and Auctionator.FullScan.Events or {}
+  local shop = Auctionator.Shopping and Auctionator.Shopping.Tab and Auctionator.Shopping.Tab.Events or {}
+  if event == inc.ScanStart or event == full.ScanStart then
+    scanBegan = time()
+  elseif event == inc.ScanComplete or event == full.ScanComplete then
+    ns.Try(NoteScan)
+  elseif event == shop.SearchStart then
+    ns.Try(SearchStarted, ...)
+  elseif event == shop.SearchEnd then
+    ns.Try(SearchEnded, ...)
+  end
+end
+
+local function WatchScans()
+  if type(Auctionator) ~= "table" then return end
+  local db = Auctionator.Database
+  if type(db) == "table" and type(db.SetPrice) == "function" and db ~= hookedDb and hooksecurefunc then
+    hookedDb = db
+    hooksecurefunc(db, "SetPrice", function(_, key)
+      if key == nil then return end
+      seenAt[key] = time()
+      -- Seen again since the last whole scan (a search): it's listed.
+      local id = tonumber(key)
+      local scan = id and P.LastScan()
+      if scan and type(scan.out) == "table" and scan.out[id] then scan.out[id] = nil end
+      local gone = id and P.Gone()
+      if gone and gone[id] then gone[id] = nil end
+    end)
+  end
+  local bus = Auctionator.EventBus
+  if not listening and type(bus) == "table" and type(bus.Register) == "function" then
+    local events = {}
+    for _, kind in ipairs({ Auctionator.IncrementalScan, Auctionator.FullScan }) do
+      local e = type(kind) == "table" and kind.Events
+      if type(e) == "table" and e.ScanStart and e.ScanComplete then
+        events[#events + 1] = e.ScanStart
+        events[#events + 1] = e.ScanComplete
+      end
+    end
+    local shop = Auctionator.Shopping and Auctionator.Shopping.Tab and Auctionator.Shopping.Tab.Events
+    if type(shop) == "table" and shop.SearchStart and shop.SearchEnd then
+      events[#events + 1] = shop.SearchStart
+      events[#events + 1] = shop.SearchEnd
+    end
+    if #events > 0 then
+      listening = true
+      ns.Try(bus.Register, bus, scanListener, events)
+    end
+  end
+end
+ns.On("PLAYER_LOGIN", WatchScans)
+ns.On("AUCTION_HOUSE_SHOW", WatchScans)
 
 ns.On("AUCTION_HOUSE_CLOSED", function()
   if Planner.PricesChanged() then

@@ -4,7 +4,7 @@ A profession companion for World of Warcraft: Forever. Pick a goal (a skill leve
 gear upgrade) and it works out the cheapest way there from what you own, vendor and trainer
 prices, and auction prices. The steps tick themselves off as you go.
 
-**Version 1.3.0.**
+**Version 1.4.0.**
 
 ## Requirements
 
@@ -44,6 +44,16 @@ leveling bring back. Three choices sit under it, each with what the goal nets th
 - **Keep them**: sell nothing, so the recipes that take the least gold to buy.
 
 Both plans are worked out once when you pick a goal; a click then just shows the one you chose.
+
+With **Disenchant** chosen on a character that isn't an enchanter, the mailbox window gets a **Mail to
+disenchanter** button: one click mails what your plan says to disenchant, out of your bags, to your own
+character on the same ruleset and faction with the most Enchanting. Right-click it to pick someone else.
+
+Right-click a buy step, or a material, to plan **without buying any more of it**: what you hold is used and the
+plan finds other recipes past the rest. Right-click the material again to allow it. A click on an enchant step
+that goes on gear (Enchant Chest, Bracer, Cloak...) does that enchant on the piece you wear in that slot and makes
+a **QM Enchant** macro: one enchant a press, with the Enchanting window open; it moves on to the plan's next
+enchant by itself. Where a step sends you is always the nearest place that has it, whether you've been there or not.
 
 Plans are worked out again by themselves only when something that can change the cheapest route does: new
 auction prices, a recipe or rank learned, a vendor or trainer seen for the first time. Gold, bags and skill
