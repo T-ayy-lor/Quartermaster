@@ -1238,13 +1238,35 @@ function P.LearnSpot(key, profession, spell, learn)
   return best
 end
 
+-- Returns the trip's cost and the place, or nil. A walk pays it once per place (Run:tripFor), so
+-- recipes at a place the plan already goes to cost no more trips (2026-12-11, the user: "making me come
+-- to stormwind, this tower, back to stormwind, back to this tower, is absurd").
 function P.Trip(key, profession, spell, learn)
   if not P.Here() or learn.how == "ah" then return nil end
   local spot = P.LearnSpot(key, profession, spell, learn)
   if not spot then return nil end
-  if P.Far(spot) then return P.TRIP end
+  if P.Far(spot) then return P.TRIP, spot end
   return nil
 end
+
+-- Whether two places are one stop (the same town or camp): within P.STOP_NEAR of each other.
+P.STOP_NEAR = 400
+function P.SameStop(a, b)
+  if not (a and b and a.map and b.map and a.x and b.x) then return false end
+  local d = P.Distance(a, b)
+  return d ~= nil and d <= P.STOP_NEAR
+end
+
+-- How many trips a list of places makes, the first time each comes up, given places already on
+-- the way (seen, a list it adds to).
+local function newPlace(seen, spot)
+  for _, v in ipairs(seen) do
+    if P.SameStop(v, spot) then return false end
+  end
+  seen[#seen + 1] = spot
+  return true
+end
+P.NewPlace = newPlace
 
 -- Every recipe of the profession this character could use: ones it knows, and ones it can learn
 -- from a recorded trainer, a recorded vendor (for gold), or a pattern on the auction house.
@@ -1385,7 +1407,7 @@ function P.BuildRecipes(key, profession, includeAHPatterns, market)
           skip("needs a higher character level")
           ok = false
         end
-        if ok and learn then learn.trip = P.Trip(key, profession, spell, learn) end
+        if ok and learn then learn.trip, learn.tripSpot = P.Trip(key, profession, spell, learn) end
         if ok then
           recipes[#recipes + 1] = {
             spell = spell, name = r.name or ref.n or ("recipe " .. spell), item = r.item,
@@ -1424,6 +1446,7 @@ function P.NewRun(recipes, market, owned, weight, noMake, prepaid, mats)
     toolLearns = {},               -- recipes learned to make a tool, in order
     commits = {},                  -- one per skill point gained
     whole = false,                 -- true: sub-crafts are made in whole numbers
+    visits = {},                   -- far places the plan already goes to (a trip there is paid once)
   }, Run)
   for _, r in ipairs(recipes) do
     if r.known then run.learned[r.spell] = true end
@@ -1566,6 +1589,17 @@ function Run:back(recipe, crafts)
   return price and price * recipe.makes * crafts or 0
 end
 
+-- What going to learn a recipe adds: its trip, unless the plan already goes there.
+function Run:tripFor(learn)
+  if not (learn and learn.trip) then return 0 end
+  if learn.tripSpot then
+    for _, v in ipairs(self.visits) do
+      if P.SameStop(v, learn.tripSpot) then return 0 end
+    end
+  end
+  return learn.trip
+end
+
 -- Lowest average cost per point over the next stretch with this recipe, or nil.
 function Run:score(recipe, skill, target)
   if recipe.required > skill then return nil end
@@ -1573,8 +1607,8 @@ function Run:score(recipe, skill, target)
   if not self.learned[recipe.spell] then
     if recipe.learn.skill > skill then return nil end
     if not self.prepaid[recipe.spell] then total = total + recipe.learn.cost end
-    -- A far-off place to learn it counts against it either way (P.Trip).
-    total = total + (recipe.learn.trip or 0)
+    -- A far-off place to learn it counts against it either way (P.Trip), once per place.
+    total = total + self:tripFor(recipe.learn)
   end
   local inv = trialOf(self.inv)
   -- A tool or camp station it needs: one, the first time a recipe needs it.
@@ -1622,6 +1656,7 @@ function Run:walk(skill, target)
     if not self.learned[recipe.spell] then
       self.learned[recipe.spell] = true
       learn = recipe.learn
+      if learn and learn.trip and learn.tripSpot then newPlace(self.visits, learn.tripSpot) end
     end
     local stationGold = 0
     local learnedBefore = #self.toolLearns
@@ -1713,6 +1748,11 @@ function P.PlanSkill(key, profession, target, opts)
   if target == nil then target = cap end
   -- Past the cap: the plan trains each rank on the way, at the point the skill gets there.
   local ranks, rankAt = P.Ranks(key, profession, cap, target), {}
+  -- Far places the plan goes to anyway (the rank trainers): recipes taught there add no trip.
+  local tripSeed = {}
+  for _, rank in ipairs(ranks) do
+    if rank.map and rank.x and P.Far(rank) then newPlace(tripSeed, { map = rank.map, x = rank.x, y = rank.y }) end
+  end
   for _, rank in ipairs(ranks) do
     rankAt[rank.cap] = true
     if rank.cap == 0 then
@@ -1750,6 +1790,7 @@ function P.PlanSkill(key, profession, target, opts)
   local function walks(mats)
     for _, weight in ipairs(opts.weights or OWNED_WEIGHTS) do
       local trial = P.NewRun(recipes, market, owned, weight, opts.noMake, nil, mats)
+      trial.visits = copy(tripSeed)
       trial.sell = walkSell
       local got = trial:walk(skill, target)
       local trials = { { trial, got } }
@@ -1761,13 +1802,17 @@ function P.PlanSkill(key, profession, target, opts)
       end
       if any then
         local again = P.NewRun(recipes, market, owned, weight, opts.noMake, paid, mats)
+        again.visits = copy(tripSeed)
         again.sell = walkSell
         trials[2] = { again, again:walk(skill, target) }
       end
       for _, t in ipairs(trials) do
         local gold = t[1]:gold()
+        -- Each far place once (rank trainers' places are on the way already).
+        local seen = copy(tripSeed)
         for _, commit in ipairs(t[1].commits) do
-          if commit.learn then gold = gold + (commit.learn.trip or 0) end
+          local l = commit.learn
+          if l and l.trip and (not l.tripSpot or newPlace(seen, l.tripSpot)) then gold = gold + l.trip end
           gold = gold - (commit.back or 0)
         end
         -- Furthest skill first, then least gold.
@@ -1831,6 +1876,7 @@ function P.PlanSkill(key, profession, target, opts)
   -- 2. Whole numbers: each stretch is a whole number of crafts, and its materials are worked
   --    out again for exactly that many, so the shopping list always covers the craft counts.
   local final = P.NewRun(recipes, market, owned, run.weight, opts.noMake)
+  final.visits = copy(tripSeed)
   final.whole = true
   local buys, uses, makes = {}, {}, {}
   local makeOrder = {}

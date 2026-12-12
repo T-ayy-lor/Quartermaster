@@ -116,7 +116,7 @@ local function rankStep(profession, rank)
   local fee = (rank.fee or 0) > 0 and (", " .. Money(rank.fee)) or ""
   local unsure = rank.who and rank.fee and not rank.sure and ". Whether this trainer teaches it isn't in the data yet" or ""
   local step = { k = "rank", profession = profession, cap = rank.cap, cost = (rank.fee or 0) > 0 and rank.fee or nil,
-    teach = rank.spell, prof = rank.spell and profession or nil,
+    teach = rank.spell, prof = rank.spell and profession or nil, at = rank.at,
     title = rank.cap == 0 and ("Learn %s"):format(profession) or ("Train %s %s"):format(rank.name, profession),
     sub = rank.cap == 0 and (rank.fee and ("At %s%s. You haven't learned it yet%s"):format(at, fee, unsure)
         or ("At %s. You haven't learned it yet; what it costs isn't counted"):format(at))
@@ -175,6 +175,7 @@ local function delivery(plan, key, market)
         teach = l.how == "trainer" and l.spell or nil, prof = l.how == "trainer" and plan.profession or nil,
         -- A pattern bought from a vendor: the nearest seller from where you are, live (Plan.lua).
         pattern = l.how == "vendor" and l.item or nil,
+        need = l.skill, -- the skill it's learned at (G.GroupStops)
         cost = (not l.unknownCost and (l.cost or 0) > 0) and l.cost or nil }
       if l.how == "ah" then
         step.sub = "Buy the pattern at the auction house (it's on your shopping list), about " .. Money(l.cost)
@@ -1956,6 +1957,111 @@ end
 -- that step ("Buy 8 Fine Thread", not 6 now and 2 later), another item goes right after it.
 -- Nothing moves past a step that's already done. Returns the two lists as the window should show
 -- them; `cache` (kept by the caller, per goal) holds the joined steps so their progress stays.
+-- Fewer trips (2026-12-11, the user, sent from Kitta Firewind's tower to Stormwind for a pattern and
+-- back to the tower for a recipe: "making me come to stormwind, this tower, back to stormwind, back to
+-- this tower, is absurd"; then: "I EXPECT YOU TO BE COMPETENT AND COMPREHENSIVE"). On the steps as
+-- shown (the plan itself isn't changed):
+--  * A pattern a vendor sells for gold is bought on the first errands (it can be bought before the
+--    skill to learn it is there): a "Buy <pattern>" step after the opening errands, or at the step
+--    you're on in a plan under way; its learn step becomes "use it from your bags", going nowhere.
+--  * Every errand at a place (a trainer's recipe or rank, a vendor's goods or pattern) is done on the
+--    first visit to that place where it can be: the same stop is within P.STOP_NEAR, judged where the
+--    step really sends you (placeOf, the window's PlaceOf: the nearest trainer or seller now). A recipe
+--    needs the skill it's learned at by then, a rank the skill it's trained at (and the rank before it
+--    first); goods and patterns can be bought any time.
+-- `skill` is the profession's skill when the plan was worked out; `cache` keeps the made steps (so
+-- their progress stays); placeOf(step) gives { map, x, y } or nil. Returns the new list.
+function G.GroupStops(steps, skill, cache, placeOf)
+  cache = cache or {}
+  local function spot(step)
+    if placeOf then
+      local ok, where = pcall(placeOf, step)
+      if ok and type(where) == "table" and where.map and where.x then return where end
+      if ok then return nil end
+    end
+    if step.map and step.x then return { map = step.map, x = step.x, y = step.y } end
+  end
+  local function same(a, b)
+    if not (a and b) then return false end
+    if P.SameStop then return P.SameStop(a, b) end
+    return a.map == b.map and a.x == b.x and a.y == b.y
+  end
+  -- Vendor patterns: bought up front, learned from the bags.
+  local buys, out = {}, {}
+  for _, step in ipairs(steps) do
+    if step.k == "learn" and step.pattern and step.map and not step.done and not step.noBuy then
+      local item = step.pattern
+      local buy = cache[item]
+      if not buy then
+        buy = { k = "buy", item = item, icon = step.icon, n = 1, title = "Buy " .. P.ItemName(item), learns = step.spell,
+          sub = tostring(step.where) .. (step.cost and (", " .. Money(step.cost)) or "")
+            .. (step.need and (". You can learn it at " .. step.need) or ""),
+          map = step.map, x = step.x, y = step.y, where = step.where, at = step.where, unit = step.cost or 0,
+          cost = step.cost } -- the price counts until it's bought (StillToSpend)
+        local used = {}
+        for k, v in pairs(step) do used[k] = v end
+        used.map, used.x, used.y, used.where, used.pattern, used.at, used.cost = nil, nil, nil, nil, nil, nil, nil
+        used.sub = "Use the pattern from your bags" .. (step.need and (" (it needs " .. step.need .. ")") or "")
+        cache[item] = buy
+        cache[step] = used
+      end
+      buys[#buys + 1] = buy
+    end
+    out[#out + 1] = cache[step] or step
+  end
+  if #buys > 0 then
+    local at = 1
+    while out[at] and (out[at].done or out[at].k == "collect" or out[at].k == "buy" or out[at].k == "bank") do
+      at = at + 1
+    end
+    for i = #buys, 1, -1 do table.insert(out, at, buys[i]) end
+  end
+  -- What may move, and what it needs by then.
+  local function movable(step)
+    if step.done then return false end
+    if step.k == "learn" then return step.teach ~= nil end
+    if step.k == "rank" then return true end
+    if step.k == "buy" then return step.map ~= nil or step.at ~= nil end
+    return false
+  end
+  local i = 1
+  while i <= #out do
+    local step = out[i]
+    local here = movable(step) and spot(step)
+    if here then
+      -- A rank never goes before the rank ahead of it.
+      local lastRank = 0
+      if step.k == "rank" then
+        for j = 1, i - 1 do
+          if out[j].k == "rank" and not out[j].done then lastRank = j end
+        end
+      end
+      local reached, target = skill or 0, nil
+      for j = 1, i - 1 do
+        local before = out[j]
+        if not target and not before.done and before.k ~= "sell" and j >= lastRank and same(spot(before), here) then
+          local ok = true
+          if step.k == "learn" then ok = (step.need or 0) <= reached
+          elseif step.k == "rank" then ok = (step.at or 0) <= reached end
+          if ok then target = j end
+        end
+        if before.k == "craft" and type(before.skill) == "number" and before.skill > reached then reached = before.skill end
+      end
+      if target then
+        -- After the errands already at that stop.
+        local put = target
+        while put + 1 < i and same(spot(out[put + 1]), here) do put = put + 1 end
+        if put + 1 < i then
+          table.remove(out, i)
+          table.insert(out, put + 1, step)
+        end
+      end
+    end
+    i = i + 1
+  end
+  return out
+end
+
 function G.FoldBuys(lead, tail, cache)
   local function vendorBuy(step)
     return step.k == "buy" and step.item and step.at and step.unit and not step.done
@@ -2128,6 +2234,8 @@ local function tail(plan, skillPlan, e, first, carry, count)
     local how = src.how
     local step = { k = "learn", spell = e.spell, icon = e.item, title = "Learn " .. e.name }
     if how == "trainer" then step.teach, step.prof = e.spell, plan.profession end
+    -- The skill it's learned at (G.GroupStops).
+    step.need = src.skill or e.skill
     if how == "trainer" and src.confirmed then
       step.sub = tostring(src.who) .. inZone(src.zone) .. ", " .. Money(src.gold)
       gold = gold + src.gold
@@ -2139,6 +2247,11 @@ local function tail(plan, skillPlan, e, first, carry, count)
       step.cost = (src.gold or 0) > 0 and src.gold or nil
       others = list(src.others)
       put(step, place(src))
+      -- A pattern for gold alone can be bought on the first trip through town (G.GroupStops).
+      if #others == 0 and not repNeeded(key, src) then
+        local ref = P.RecipeRef and P.RecipeRef(e.spell)
+        step.pattern = src.item or (ref and ref.p) or nil
+      end
       -- A vendor that asks for a standing: the cheapest writs to earn the reputation come first.
       local wanted = 0
       for _, o in ipairs(others) do

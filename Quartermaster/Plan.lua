@@ -316,6 +316,18 @@ local function ViewOf(plan)
     for _, list in ipairs({ lead, tail }) do
       for _, step in ipairs(list) do v.steps[#v.steps + 1] = step end
     end
+    -- Fewer trips: patterns bought with the first errands, trainer recipes with an earlier stop there.
+    if ns.Goals and ns.Goals.GroupStops then
+      plan.stops = type(plan.stops) == "table" and plan.stops or {}
+      local goal = tostring(plan.selected)
+      plan.stops[goal] = plan.stops[goal] or {}
+      local function placeOf(step)
+        local m, x, y = PlaceOf(step)
+        if m then return { map = m, x = x, y = y } end
+      end
+      local ok, grouped = pcall(ns.Goals.GroupStops, v.steps, plan.skill, plan.stops[goal], placeOf)
+      if ok and type(grouped) == "table" then v.steps = grouped end
+    end
     for _, list in ipairs({ level and level.mats or {}, t.mats or {} }) do
       for _, mat in ipairs(type(list) == "table" and list or {}) do
         if mat.item then
@@ -662,6 +674,9 @@ local function IsDone(v, i, step)
     return bags >= (step.want or step.n or 0) or total <= bags
   elseif k == "craft" and step.carried then
     -- Bad luck, but the next recipe carries on from here.
+    return true
+  elseif k == "buy" and step.learns and (Try(IsPlayerSpell, step.learns) or (step.item and Count(step.item, true) >= 1)) then
+    -- A pattern bought to learn: done once it's held or learned.
     return true
   elseif k == "buy" or k == "collect" or k == "make" or k == "craft" or k == "currency" or k == "auction" or k == "writ" or k == "rep" then
     -- Something got for reputation's sake (receipts) is also done once the reputation is there.
@@ -1235,7 +1250,7 @@ function ns.PlanSetCount(index, n)
     plan.picked = plan.multi.ids
   end
   local goal = tostring(plan.selected)
-  for _, kept in ipairs({ plan.bankSteps, plan.auctionSteps, plan.folds }) do
+  for _, kept in ipairs({ plan.bankSteps, plan.auctionSteps, plan.folds, plan.stops }) do
     if type(kept) == "table" then kept[goal] = nil end
   end
   ns.MarkDirty("plan")
@@ -2807,7 +2822,7 @@ function ns.PlanSetCrafts(mode)
   if cross then
     -- Steps the window added for the other route (bank, auction stop, folded buys) go with it.
     for _, plan in pairs(ns.Planner.Plans()) do
-      plan.bankSteps, plan.auctionSteps, plan.folds = nil, nil, nil
+      plan.bankSteps, plan.auctionSteps, plan.folds, plan.stops = nil, nil, nil, nil
     end
   end
   ns.MarkDirty("plan")
